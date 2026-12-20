@@ -404,12 +404,59 @@ def _universe(E):
     return out
 
 
+def clean_secrets():
+    """ينظّف TELEGRAM_TOKEN / TELEGRAM_CHAT_ID من الفراغات والمحارف الخفية (لصق من كيبورد عربي) وبادئة bot."""
+    import re
+    notes = []
+    raw = os.getenv("TELEGRAM_TOKEN", "")
+    tok = "".join(ch for ch in raw.strip().strip("\"'") if ch.isascii() and ch.isprintable() and not ch.isspace())
+    if tok.lower().startswith("bot") and ":" in tok:
+        tok = tok[3:]
+    if tok != raw:
+        notes.append(f"نُظّف التوكن (حُذف {len(raw) - len(tok)} محرف فراغ/خفي/زائد)")
+    cid_raw = os.getenv("TELEGRAM_CHAT_ID", "")
+    cid = "".join(ch for ch in cid_raw if ch.isascii() and (ch.isdigit() or ch in "-@" or ch.isalpha() or ch == "_"))
+    if cid != cid_raw:
+        notes.append("نُظّف CHAT_ID")
+    if tok:
+        os.environ["TELEGRAM_TOKEN"] = tok
+    if cid:
+        os.environ["TELEGRAM_CHAT_ID"] = cid
+    ok_fmt = bool(re.fullmatch(r"\d{6,12}:[A-Za-z0-9_-]{30,50}", tok))
+    return tok, cid, ok_fmt, notes
+
+
+def telegram_selfcheck():
+    """يفحص التوكن عبر getMe (قراءة فقط) ويطبع سبب الفشل بدون كشف التوكن."""
+    tok, cid, ok_fmt, notes = clean_secrets()
+    for n in notes:
+        print("تنبيه:", n)
+    if not tok:
+        return False
+    if not ok_fmt:
+        print(f"تيليجرام: شكل التوكن غير صحيح (طوله {len(tok)}؛ المتوقع مثل 1234567890:AA... بلا فراغات). انسخه من BotFather نسخاً لا كتابة.")
+        return False
+    try:
+        import requests
+        r = requests.get(f"https://api.telegram.org/bot{tok}/getMe", timeout=15)
+        if r.status_code == 200:
+            print("تيليجرام: التوكن صحيح — البوت @" + str(r.json().get("result", {}).get("username")))
+            return True
+        why = {401: "التوكن ملغى أو خاطئ (Revoke)", 404: "التوكن غير موجود/خاطئ الحروف"}.get(r.status_code, f"HTTP {r.status_code}")
+        print("تيليجرام: فشل فحص التوكن —", why)
+    except Exception as e:
+        print("تيليجرام: تعذّر الفحص:", type(e).__name__)
+    return False
+
+
 def main():
     safety.install_http_guard()                          # no non-GET / signed / trading request can leave this process
     import importlib.util
     missing = [m for m in ("indicators", "regime") if importlib.util.find_spec(m) is None]
     if missing:
         raise SystemExit("ملفات مشروعك الأصلية مفقودة بجانب البوت: " + ", ".join(m + ".py" for m in missing) + " (يستوردها bot_optimized_v5.py)")
+    clean_secrets()                                      # قبل تحميل المحرك الذي يقرأ التوكن
+    telegram_selfcheck()
     if not os.getenv("TELEGRAM_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
         print("تحذير: TELEGRAM_TOKEN/TELEGRAM_CHAT_ID غير مضبوطين — تشغيل تجريبي بلا إرسال")
     if MODE == "off":                                    # plain V5, untouched
