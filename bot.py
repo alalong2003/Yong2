@@ -9,6 +9,12 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+# رفع GitHub من الجوال لا يقبل المجلدات: إن لم يوجد مجلد v7 نفكّه من v7.zip (نفس المحتوى) قبل الاستيراد
+if not os.path.isdir(os.path.join(ROOT, "v7")) and os.path.isfile(os.path.join(ROOT, "v7.zip")):
+    import zipfile
+    with zipfile.ZipFile(os.path.join(ROOT, "v7.zip")) as _zf:
+        _zf.extractall(ROOT)
+
 from v7 import safety
 from v7.config import load_config, config_hash, redact
 from v7.engine_loader import load_engine
