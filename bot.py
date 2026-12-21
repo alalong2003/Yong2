@@ -9,11 +9,26 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-# رفع GitHub من الجوال لا يقبل المجلدات: إن لم يوجد مجلد v7 نفكّه من v7.zip (نفس المحتوى) قبل الاستيراد
-if not os.path.isdir(os.path.join(ROOT, "v7")) and os.path.isfile(os.path.join(ROOT, "v7.zip")):
-    import zipfile
-    with zipfile.ZipFile(os.path.join(ROOT, "v7.zip")) as _zf:
-        _zf.extractall(ROOT)
+# رفع GitHub من الجوال لا يقبل المجلدات: نفكّ v7.zip فوق أي مجلد v7 قديم كلما تغيّر الأرشيف (بصمة SHA256)، فلا تبقى ملفات قديمة بدل الجديدة
+_ZIP = os.path.join(ROOT, "v7.zip")
+if os.path.isfile(_ZIP):
+    import hashlib, zipfile
+    with open(_ZIP, "rb") as _fz:
+        _sha = hashlib.sha256(_fz.read()).hexdigest()
+    _mark = os.path.join(ROOT, "v7", ".zip_sha")
+    try:
+        with open(_mark, encoding="utf-8") as _fm:
+            _old = _fm.read().strip()
+    except Exception:
+        _old = ""
+    if _old != _sha:
+        with zipfile.ZipFile(_ZIP) as _zf:
+            _zf.extractall(ROOT)
+        try:
+            with open(_mark, "w", encoding="utf-8") as _fm:
+                _fm.write(_sha)
+        except Exception:
+            pass
 
 from v7 import safety
 from v7.config import load_config, config_hash, redact
@@ -107,9 +122,17 @@ def trend_step(cfg, feed, universe, btc_daily, notifier, data_dir, now, scan_new
 
 
 TITLES = {"bottom": "🎣 صيد قاع", "bounce": "🧱 ارتداد من دعم"}
+DISCLAIMER = "⚠️ توصية احتمالية ولا تضمن الربح، وليست أمر تنفيذ؛ التزم بالوقف ولا تتجاوز المخاطرة المقترحة."
+# (أرقام الاختبار التاريخي محفوظة في التوثيق والتقارير فقط، ولا تظهر في رسائل Telegram بطلب المستخدم)
 BOTTOM_EVIDENCE = "اختباري: توافق المؤشرات على بيانات تاريخية حقيقية لم يربح بعد التكاليف (PF≈0.83)."
 
 EVIDENCE = {"bottom": BOTTOM_EVIDENCE, "bounce": "تجريبية: الاختبار التاريخي لارتداد الدعم خاسر بوضوح (PF≈0.6 على آلاف الصفقات)."}
+
+
+def _msg(cfg, sym, strat_ar, sig, reasons, sz_line, extra=""):
+    """الرسالة الموحّدة لكل الاستراتيجيات (v7/decision.compose). المحرك يملأ sig['_dec']؛ عند غيابه (اختبارات) تظهر الحقول غير المحسوبة «غير متاح»."""
+    from v7 import decision as DEC
+    return DEC.compose(cfg, sym, strat_ar, sig, sig.get("_dec") or {}, reasons, extra, sz_line)
 
 
 def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
@@ -137,6 +160,10 @@ def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
         except Exception:
             continue
         if sig and sig["quote_volume_24h"] >= bc["min_quote_volume_usd"]:
+            okA, ntA = _analysis(cfg, data_dir, h1, sig, kind, key, now)
+            if not okA:
+                continue
+            sig["analysis_txt"] = ntA
             found.append((key, sig, h1))
     if kind == "bounce" and len(found) >= int(bc.get("cluster_max", 3)):   # هبوط عام: لا نرسل ارتدادات متزامنة
         print(f"bounce: {len(found)} إشارات في دورة واحدة = هبوط عام، تم تجاهلها")
@@ -152,13 +179,9 @@ def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
         if not _global_allow(cfg, data_dir, key, now, kind):
             continue
         sz = BF.size_usd(sig, cfg["capital_usd"], bc)
-        txt = (f"{TITLES[kind]} — {key.replace('USDT', '/USDT')} (شراء Spot فقط)\n"
-               f"توافق المؤشرات: {sig['votes']}/7\n" + "\n".join(f"✅ {AR[n]}" for n in sig["agree"]) +
-               ("\n" + "\n".join(f"▫️ لم يتحقق: {AR[n]}" for n in sig["against"]) if sig["against"] else "") + "\n"
-               f"دخول تقريبي: {px(sig['entry'])}\nوقف الخسارة: {px(sig['stop'])} ({sig['risk_pct_price']:.1f}%)\n"
-               f"TP1 {px(sig['tp1'])} | TP2 {px(sig['tp2'])} | TP3 {px(sig['tp3'])}\n"
-               f"حجم تقديري: {sz:,.0f}$ (مخاطرة {bc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)\n"
-               f"⚠️ {EVIDENCE[kind]} توصية وليست أمر تنفيذ؛ التزم بالوقف.")
+        txt = _msg(cfg, key, TITLES[kind], sig, [f"{AR[n]}" for n in sig["agree"]][:3],
+                   f"حجم تقديري: {sz:,.0f}$ (مخاطرة {bc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
+                   "توافق المؤشرات: " + f"{sig['votes']}/7" + ("\n" + "\n".join(f"▫️ لم يتحقق: {AR[n]}" for n in sig["against"]) if sig["against"] else "") + sig.get("analysis_txt", ""))
         notifier.send(txt, key=f"{kind}:{key}:{sig['signal_ms']}")
         if cfg.get("channel", {}).get("on_signals", True):
             send_chart(notifier, data_dir, key, h1_, f"chart:{kind}:{key}:{sig['signal_ms']}",
@@ -224,6 +247,74 @@ def _global_allow(cfg, data_dir, sym, now, strategy=""):
     return True
 
 
+def _global_peek(cfg, data_dir, sym, now):
+    """قراءة فقط (لا تستهلك حصة): هل ما زالت العملة في فترة التهدئة العامة أو بلغ السقف اليومي؟ -> (مسموح؟، نص)."""
+    g = {"per_symbol_h": 8, "per_cycle": 6, "per_day": 20, **cfg.get("global_limits", {})}
+    try:
+        with open(os.path.join(data_dir, "global_state.json"), encoding="utf-8") as fh:
+            st = json.load(fh)
+    except Exception:
+        return True, None
+    last = (st.get("sym") or {}).get(sym, 0)
+    if now - last < g["per_symbol_h"] * 3600:
+        return False, f"فترة تهدئة: أُرسلت توصية لهذه العملة قبل {(now - last) / 3600:.1f} ساعة (الحد {g['per_symbol_h']}س)"
+    day = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%d")
+    rec = (st.get("_sent") or {}).get("global") or {}
+    if rec.get("day") == day and rec.get("n", 0) >= int(g["per_day"]):
+        return False, "بلغ السقف اليومي للتوصيات"
+    return True, None
+
+
+_BOOK = {"fetch": None}          # يُضبط في scan_v7: دالة تجلب دفتر أوامر Spot العام (بيانات فقط، بلا مفاتيح)
+
+
+def _book_check(cfg, fg, sig, sym, risk_frac):
+    """دفتر الأوامر: سبريد/عمق/جدران بيع/انزلاق. إن تعذّر الجلب: لا حجب (إلا إذا require_orderbook) مع تنبيه في الرسالة."""
+    from v7 import sr_liquidity as SR
+    fetch = _BOOK["fetch"]
+    if fetch is None or sig.get("no_book"):
+        return True, [], []
+    bp = {**SR.BOOK_DEFAULTS, **{k: fg[k] for k in SR.BOOK_DEFAULTS if k in fg}}
+    try:
+        bk = fetch(sym)
+        size = min(cfg["capital_usd"] * 0.0025 / max(risk_frac, 1e-6), cfg["capital_usd"] * 0.10)
+        tp1 = float(sig.get("tp1") or sig["entry"] * (1 + risk_frac))
+        ev = SR.evaluate_book(bk, float(sig["entry"]), tp1, size, bp)
+        sig["_book"] = ev.get("metrics")
+        return ev["ok"], ev["notes"], ev["fails"]
+    except Exception as exc:
+        print("orderbook error:", type(exc).__name__, redact(str(exc))[:80])
+        if bp["require_orderbook"]:
+            return False, [], ["دفتر الأوامر غير متاح"]
+        return True, ["📖 دفتر الأوامر غير متاح الآن (لم يُحجب القرار بسببه)"], []
+
+
+_CTX = {"ctx": None}             # سياق الدورة للمحرك الموحّد (إطارات الأسواق، القوة النسبية، المقبول في الدورة)
+
+
+def _analysis(cfg, data_dir, h1, sig, name, sym, now=None):
+    """بوابة القرار الموحّدة (v7/decision.py): كل استراتيجية تمر من هنا قبل الإرسال. -> (مقبول؟، نص التحليل). النتيجة الكاملة في sig['_dec'].
+    المرفوض يُسجَّل في analysis_rejected.jsonl وفي ذاكرة الصفقات (للقياس)."""
+    from v7 import decision as DEC, sr_liquidity as SR
+    d = DEC.dcfg(cfg)
+    fg = {**SR.DEFAULTS, **cfg.get("final_gate", {})}
+    if not d.get("enabled", True) or os.getenv("V7_FINAL_GATE", "on").lower() == "off":     # الإيقاف بالبيئة للاختبارات الآلية فقط
+        return True, ""
+    try:
+        res = DEC.decide(cfg, data_dir, _CTX["ctx"], sig, name, sym, h1, now=now or time.time(),
+                         book_check=lambda s, sy, rf, w: _book_check(cfg, fg, w, sy, rf),
+                         dup_check=lambda sy: _global_peek(cfg, data_dir, sy, now or time.time()))
+    except Exception as exc:
+        print("decision error:", type(exc).__name__, redact(str(exc))[:80])
+        if _CTX["ctx"] is not None:
+            _CTX["ctx"]["engine_errors"] += 1
+        return False, ""                                   # فشل المحرك = لا توصية (الأمان أولاً)
+    sig["_dec"] = res
+    if not res["ok"]:
+        return False, ""
+    return True, res["text"]
+
+
 def send_chart(notifier, data_dir, sym, df, key, tf="1h", levels=None, head=None, p=None):
     """يرسم القناة والتحليل ويرسلهما كصورة؛ فشل الرسم لا يوقف البوت."""
     try:
@@ -283,6 +374,10 @@ def channel_step(cfg, fetched, fault, notifier, data_dir, now):
             if conf < int(cc["min_confirm"]):
                 continue
             sig["confirmations"], sig["confirm_list"] = conf, why
+            okA, ntA = _analysis(cfg, data_dir, h1, sig, "channel_" + sig["kind"], item["symbol"], now)
+            if not okA:
+                continue
+            sig["analysis_txt"] = ntA
             found.append((item["symbol"], sig, h1))
     nb = sum(1 for f_ in found if f_[1]["kind"] == "bounce")
     if nb >= int(cc.get("bounce_cluster_max", 3)):          # هبوط عام للسوق: ارتدادات كثيرة معاً = رهان واحد متكرر، فلا نرسلها
@@ -295,12 +390,9 @@ def channel_step(cfg, fetched, fault, notifier, data_dir, now):
     rec_b, left_b = _day_budget(st, "channel_bounce", cc.get("max_bounce_per_day", 3), now)
     for key, sig, h1 in found[:int(cc["max_per_cycle"])]:
         sz = CP.size_usd(sig, cfg["capital_usd"], cc)
-        txt = (f"📐 استراتيجية القناة — {key.replace('USDT', '/USDT')} (شراء Spot فقط)\nالنوع: {CHANNEL_KINDS[sig['kind']]}\n"
-               f"دخول تقريبي: {px(sig['entry'])}\nوقف الخسارة: {px(sig['stop'])} ({sig['risk_pct_price']:.1f}%)\n"
-               f"TP1 {px(sig['tp1'])} | TP2 {px(sig['tp2'])} | TP3 {px(sig['tp3'])}\n"
-               f"✅ تأكيد المؤشرات ({sig['confirmations']} شروط متحققة): {'، '.join(sig['confirm_list'])}\n"
-               f"حجم تقديري: {sz:,.0f}$ (مخاطرة {cc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)\n"
-               f"⚠️ {EVIDENCE['channel']} توصية وليست أمر تنفيذ؛ التزم بالوقف.")
+        txt = _msg(cfg, key, f"استراتيجية القناة — {CHANNEL_KINDS[sig['kind']]}", sig, list(sig["confirm_list"])[:3],
+                   f"حجم تقديري: {sz:,.0f}$ (مخاطرة {cc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
+                   f"✅ تأكيد المؤشرات ({sig['confirmations']} شروط متحققة): {'، '.join(sig['confirm_list'])}" + sig.get("analysis_txt", ""))
         rec = {"symbol": key, "kind": sig["kind"], "mode": cc["mode"], "signal_ms": sig["signal_ms"],
                **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}}
         _log(data_dir, "channel_signals.jsonl", rec)
@@ -350,6 +442,10 @@ def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
         except Exception:
             continue
         if sig and sig["quote_volume_24h"] >= gc["min_quote_volume_usd"]:
+            okA, ntA = _analysis(cfg, data_dir, h1, sig, "gainers", item["symbol"], now)
+            if not okA:
+                continue
+            sig["analysis_txt"] = ntA
             found.append((item["symbol"], sig, h1))
     found.sort(key=lambda x: -x[1]["rvol"])
     rec_day, left = _day_budget(st, "gainers", gc["max_per_day"], now)
@@ -365,12 +461,9 @@ def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
             continue
         left -= 1; rec_day["n"] += 1
         sz = GN.size_usd(sig, cfg["capital_usd"], gc)
-        txt = (f"🚀 اصطياد صاعد مبكر — {key.replace('USDT', '/USDT')} (شراء Spot فقط)\n"
-               f"بداية انفجار: اختراق أعلى 48 ساعة بحجم {sig['rvol']:.1f}× المعتاد، وتغيّر 24س {sig['chg24']:+.1f}% (لم يتأخر بعد)، RSI {sig['rsi']:.0f}\n"
-               f"دخول تقريبي: {px(sig['entry'])}\nوقف الخسارة: {px(sig['stop'])} ({sig['risk_pct_price']:.1f}%)\n"
-               f"TP1 {px(sig['tp1'])} | TP2 {px(sig['tp2'])} | TP3 {px(sig['tp3'])}\n"
-               f"حجم تقديري: {sz:,.0f}$ (مخاطرة {gc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)\n"
-               f"⚠️ {EVIDENCE['gainers']} توصية وليست أمر تنفيذ؛ التزم بالوقف.")
+        txt = _msg(cfg, key, "اصطياد الصاعدين مبكراً", sig,
+                   [f"اختراق أعلى 48 ساعة بحجم {sig['rvol']:.1f}× المعتاد", f"تغيّر 24س {sig['chg24']:+.1f}% (لم يتأخر بعد)", f"RSI {sig['rsi']:.0f}"],
+                   f"حجم تقديري: {sz:,.0f}$ (مخاطرة {gc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)", sig.get("analysis_txt", ""))
         notifier.send(txt, key=f"gainers:{key}:{sig['signal_ms']}")
         if cfg.get("channel", {}).get("on_signals", True):
             send_chart(notifier, data_dir, key, h1, f"chart:gainers:{key}:{sig['signal_ms']}",
@@ -447,6 +540,10 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
                 print("pack error:", name, type(exc).__name__)
                 continue
             if sig and sig["quote_volume_24h"] >= pc["min_quote_volume_usd"]:
+                okA, ntA = _analysis(cfg, data_dir, h1, sig, name, item["symbol"], now)
+                if not okA:
+                    continue
+                sig["analysis_txt"] = ntA
                 found.append((item, name, sig, h1))
     found.sort(key=lambda x: -x[2]["quote_volume_24h"])
     sent = 0
@@ -474,13 +571,9 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
             continue
         left -= 1; rec_day["n"] += 1
         sz = SP.size_usd(sig, cfg["capital_usd"], pc)
-        txt = (f"📊 BINANCE SPOT SIGNAL — V7\n\nالعملة: {sym.replace('USDT', '/USDT')}\nالاتجاه: BUY (شراء Spot فقط)\n"
-               f"الاستراتيجية: {SP.AR[name]} ({name})\nحالة السوق: {SP.REGIME_AR.get(sig['regime'], sig['regime'])}\n\n"
-               f"دخول تقريبي: {px(sig['entry'])}\nوقف الخسارة: {px(sig['stop'])} ({sig['risk_pct_price']:.1f}%)\n"
-               f"TP1 {px(sig['tp1'])} | TP2 {px(sig['tp2'])} | TP3 {px(sig['tp3'])}\n\nأسباب إصدار التوصية:\n"
-               + "\n".join(f"- {r}" for r in sig["reasons"]) +
-               f"\n✅ تأكيد المؤشرات: {sig['confirmations']} مجموعات مستقلة ({'، '.join(sig['confirm_list'])})"
-               f"\n\nحجم تقديري: {sz:,.0f}$ (مخاطرة {pc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)\n⚠️ {PACK_EVIDENCE[name]} توصية وليست أمر تنفيذ؛ التزم بالوقف.")
+        txt = _msg(cfg, sym, f"{SP.AR[name]} ({name})", sig, list(sig["reasons"])[:3],
+                   f"حجم تقديري: {sz:,.0f}$ (مخاطرة {pc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
+                   f"✅ تأكيد المؤشرات: {sig['confirmations']} مجموعات مستقلة ({'، '.join(sig['confirm_list'])})" + sig.get("analysis_txt", ""))
         notifier.send(txt, key=f"pack:{sym}:{name}:{sig['signal_ms']}")
         if cfg.get("channel", {}).get("on_signals", True):
             send_chart(notifier, data_dir, sym, h1, f"chart:pack:{sym}:{name}:{sig['signal_ms']}",
@@ -498,15 +591,70 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
 GATED_KEYS = {"volatility_squeeze_breakout", "liquidity_sweep_reclaim", "momentum_continuation"}
 
 
+def _post_cycle(cfg, data_dir, ctx, notifier, now, n_ready, n_universe, stats, fault, sent_total):
+    """نهاية الدورة: حلّ نتائج ذاكرة الصفقات، تقرير «لا صفقات»، التقرير الأسبوعي، والتنظيف التلقائي."""
+    from v7 import decision as DEC, trade_memory as TM, strategy_performance as SPF, no_trade as NT, housekeeping as HK
+    d = DEC.dcfg(cfg)
+    if ctx is not None and DEC.mode(d, "trade_memory") != "off":
+        fr = ctx["frames"]
+        n = TM.resolve(data_dir, cfg, lambda sym, src: (fr.get(sym) or (None,))[0], now)
+        if n:
+            print(f"trade memory: resolved {n}")
+    if ctx is not None and DEC.mode(d, "no_trade_report") != "off":
+        NT.log_cycle(data_dir, now, n_ready, n_universe, ctx["candidates"], ctx["accepted_n"], ctx["reasons"], fault, stats.get("no_data", 0), ctx["engine_errors"], ctx.get("detail"))
+        hrs = int(d["no_trade_report_hours"])
+        slot = int(now // (hrs * 3600))
+        if ctx["accepted_n"] == 0 and sent_total == 0:
+            sm = NT.summarize(data_dir, hrs, now)
+            txt = NT.report_text(sm, hrs)
+            if txt:
+                notifier.send(txt, key=f"notrade:{slot}")
+    u = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+    if DEC.mode(d, "strategy_performance") != "off" and u.weekday() == int(d["weekly_report_dow"]) and u.hour >= 8:
+        txt = SPF.weekly_report(data_dir, d["strategy_performance"])
+        notifier.send(txt, key=f"weekly:{u.strftime('%G-%V')}")
+    if ctx is not None and DEC.mode(d, "decision_intel") != "off" and (ctx.get("accepted_rows") or ctx.get("rejected_rows")):
+        from v7 import decision_intel as DI
+        rej = sorted(ctx.get("rejected_rows", []), key=lambda r: -(r.get("score") or 0))
+        _log(data_dir, "decision_log.jsonl", {"ts": int(now), "accepted": ctx.get("accepted_rows", []), "rejected_top": DI.rejected_summary(rej, 10),
+                                              "n_rejected": len(rej)})
+    HK.run(data_dir, d.get("housekeeping"), now)
+
+
+def _patch_tb(E):
+    """يُبقي عمود taker-buy-base (فهرس 9 في شموع Spot) لحساب CVD دون تعديل ملف المحرك V5 المثبّت بالبصمة."""
+    import pandas as pd
+    if getattr(E, "_tb_patched", False) or not hasattr(E, "to_df"):
+        return
+    orig = E.to_df
+
+    def to_df_tb(rows):
+        df = orig(rows)
+        try:
+            tb = pd.to_numeric(pd.Series([r[9] if len(r) > 9 else None for r in rows[:-1]]), errors="coerce")
+            if len(tb) == len(df):
+                df["tb"] = tb.to_numpy(float)
+        except Exception:
+            pass
+        return df
+    E.to_df = to_df_tb
+    E._tb_patched = True
+
+
 def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=None):
     t0 = time.time()
     now = now or time.time()
     feed = feed or DataFeed(E, max_fail_ratio=cfg["data_quality"]["max_fail_ratio"], min_requests=cfg["data_quality"]["min_requests"])
+    _patch_tb(E)
     feed.new_cycle()
     notifier = notifier or Notifier(os.getenv("TELEGRAM_TOKEN", ""), os.getenv("TELEGRAM_CHAT_ID", ""), data_dir, cfg)
     tracker = LiveTracker(data_dir, cfg, source="live")
     paper = LiveTracker(data_dir, cfg, source="paper")           # untested strategies (confluence in `paper` mode) are only tracked here
     sig_engine = SignalEngine(cfg, E, cal)
+    try:
+        _BOOK["fetch"] = lambda sym: E.get(f"{E.SPOT}/api/v3/depth", {"symbol": sym, "limit": 100})
+    except Exception:
+        _BOOK["fetch"] = None
     state = E.load_state()
     stats = collections.Counter()
     hour_key = _utc_now().strftime("%Y%m%d%H")
@@ -596,6 +744,24 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             notifier.send(format_risk_alert("عطل بيانات", "فشل جلب بيانات Binance بنسبة مرتفعة: أُوقفت التوصيات في هذه الدورة (لا توصية أفضل من توصية ببيانات معطوبة)."),
                           key=f"fault:{hour_key}")
 
+    # ---- محرك القرار الموحّد: سياق الدورة (إطارات كل العملات، القوة النسبية مقابل BTC، صحة الاستراتيجيات)
+    ctx = None
+    try:
+        from v7 import decision as DEC, strategy_performance as SPF, trade_memory as TM
+        dcf = DEC.dcfg(cfg)
+        if dcf["enabled"] and MODE != "off":
+            frames = {it["symbol"]: (h1_, h4_, h15_, it["src"]) for it, h1_, h4_, h15_, _e in fetched if h1_ is not None}
+            b15, _ = feed.klines(btc_item, "15m")
+            health = SPF.evaluate_health(data_dir, dcf["strategy_performance"], now) if DEC.mode(dcf, "strategy_performance") != "off" else {}
+            dget = (lambda url, params: E.get(url, params, tries=1)) if DEC.mode(dcf, "oi_funding") != "off" else None
+            ctx = DEC.new_ctx(now, frames, b1, b15, dget, health)
+            if DEC.mode(dcf, "relative_strength") != "off":
+                DEC.build_rs(ctx, dcf["relative_strength"])
+    except Exception as exc:
+        ctx = None
+        print("decision ctx error:", redact(type(exc).__name__), redact(str(exc))[:100])
+    _CTX["ctx"] = ctx
+
     closed, open_recs = tracker.closed(), tracker.active_for_portfolio()
     decisions = []
     for item, h1, h4, h15, err in fetched:
@@ -664,18 +830,41 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
                 sid_p = paper.register(item, s, D["signal_close_ms"], meta={"v7_score": s["v7_score"], "strategy": s.get("strategy_key")})
                 _log(data_dir, "paper_issued.jsonl", {"id": sid_p, "strategy": s.get("strategy_key"), "v7_score": s["v7_score"]})
             continue
+        sg = {"entry": s.get("entry"), "stop": s.get("stop"), "tp1": s.get("tp1"), "tp2": s.get("tp2"), "tp3": s.get("tp3"), "no_book": item["src"] != "spot",
+              "signal_ms": D.get("signal_close_ms"), "close_ms": D.get("signal_close_ms")}
+        okA, ntA = _analysis(cfg, data_dir, D["_h1"], sg, s.get("strategy_key") or "v5", item["symbol"], now)
+        if not okA:
+            stats["analysis_rejected"] += 1
+            continue
+        for k_ in ("stop", "tp1", "tp2", "tp3"):                # وقف تكيّفي (إن فُعِّل) يعدّل الأرقام التي تُرسل وتُتتبَّع
+            if sg.get(k_) is not None and s.get(k_) is not None and sg[k_] != s[k_]:
+                s[k_] = sg[k_]
         ret = D["_h1"].close.pct_change().tail(72).to_numpy()
         if any((lambda c: c is not None and c >= cfg["risk"]["corr_threshold"])(return_correlation(
                 np.cumprod(1 + np.nan_to_num(a)), np.cumprod(1 + np.nan_to_num(ret)))) for a in accepted):
             stats["correlated_in_scan"] += 1
             continue
+        if not _global_allow(cfg, data_dir, item["symbol"], now, s.get("strategy_key") or "v5"):
+            stats["global_limit"] += 1
+            continue
         sid_ms = D["signal_close_ms"]
-        text = format_signal(item, D, cfg)
+        Lv = (D.get("v7") or {}).get("levels") or {}
+        dec_ = sg.get("_dec") or {}
+        if Lv.get("entry_zone"):
+            dec_["entry_zone"] = tuple(Lv["entry_zone"])
+        if dec_.get("score") is None and (D.get("v7") or {}).get("score", {}).get("signal_score") is not None:
+            dec_["score"] = float(D["v7"]["score"]["signal_score"])      # عند غياب درجة المحرك (مثلاً مُعطَّل) تُعرض درجة V7 الحالية
+        sg["_dec"] = dec_
+        sg.update(entry=s.get("entry") or sg["entry"], stop=s["stop"])
+        text = _msg(cfg, item["symbol"], " + ".join(s.get("strategies", [s.get("strategy", "V5")])), sg, list(s.get("reasons", []))[:3],
+                    (f"حجم تقديري: {Lv['size_usd']:,.0f}$ (مخاطرة {Lv['risk_pct']}% من {cfg['capital_usd']:,.0f}$)" if Lv.get("size_usd") else ""),
+                    (f"شرط إلغاء التوصية: {Lv['invalidation']}" if Lv.get("invalidation") else "") + ntA)
+        text = text.replace("— Spot —", "— Alpha —") if item["src"] == "alpha" else text
         ev = cfg.get("strategy_evidence", {}).get(s.get("strategy_key"))
         if promoted:
             text += f"\n\n🔔 رُقّيت للإرسال بسبب توافق المؤشرات: {promoted}."
-        if ev:
-            text += f"\n\n⚠️ تجريبية: {ev}. التزم بالوقف ولا تتجاوز المخاطرة المقترحة."
+        if ev and "احتمالية" not in text:
+            text += "\n\n" + DISCLAIMER
         sid = f"{item['src']}:{item['symbol']}:{sid_ms}"
         if cfg["telegram"]["send_new"]:
             notifier.send(text, key=f"new:{sid}")
@@ -729,6 +918,11 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             chart_step(cfg, E, notifier, data_dir, now)
     except Exception as exc:
         print("channel step error:", redact(type(exc).__name__), redact(str(exc))[:120])
+    try:
+        _post_cycle(cfg, data_dir, ctx, notifier, now, len(ready), len(universe), stats, fault, sent + bsent + csent)
+    except Exception as exc:
+        print("post-cycle error:", redact(type(exc).__name__), redact(str(exc))[:100])
+    _CTX["ctx"] = None
     print(f"V7[{MODE}] bottom_sent={bsent} channel+pack_sent={csent} scanned {len(ready)}/{len(universe)} | issued {sent} | {dict(stats)} | {time.time() - t0:.0f}s")
     return {"scanned": len(ready), "issued": sent, "stats": dict(stats)}
 
