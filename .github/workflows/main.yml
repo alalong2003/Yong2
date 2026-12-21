@@ -1,29 +1,58 @@
-name: Binance Spot V7 Bot
-
+name: binance-bot-v7
 on:
+  schedule: [{cron: "*/30 * * * *"}]     # كل 30 دقيقة (قد يتأخر GitHub بضع دقائق)
   workflow_dispatch:
-  schedule:
-    - cron: "*/30 * * * *"
+    inputs:
+      chart_symbols:
+        description: "رسم وتحليل القناة لهذه الرموز (مثال: BTCUSDT,ETHUSDT) — اتركه فارغاً لتجاهله"
+        required: false
+        default: ""
 
+permissions:
+  contents: read
+concurrency:
+  group: binance-bot-v7
+  cancel-in-progress: false
 jobs:
-  run-bot:
+  scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - run: pip install -r requirements.txt
+      - name: Restore state (cooldown / outcomes)
+        uses: actions/cache/restore@v4
         with:
-          python-version: "3.11"
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Run bot
+          path: |
+            sent.json
+            signal_outcomes.json
+            signal_outcomes.jsonl
+            decisions.jsonl
+            regime_log.jsonl
+            v7_data
+          key: botstate-${{ github.run_id }}
+          restore-keys: botstate-
+      - name: Scan (recommendations only — no orders)
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          V7_MODE: "on"
+          V7_MODE: on
           RUN_ONCE: "1"
+          FILTER_MODE: baseline
+          OPT_PRESET: baseline
+          CHART_SYMBOLS: ${{ github.event.inputs.chart_symbols }}
         run: python bot.py
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            sent.json
+            signal_outcomes.json
+            signal_outcomes.jsonl
+            decisions.jsonl
+            regime_log.jsonl
+            v7_data
+          key: botstate-${{ github.run_id }}
