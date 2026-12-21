@@ -23,6 +23,15 @@ if os.path.isfile(_ZIP):
         _old = ""
     if _old != _sha:
         with zipfile.ZipFile(_ZIP) as _zf:
+            _names = {_n.split("/", 1)[1] for _n in _zf.namelist() if _n.startswith("v7/") and _n.endswith(".py")}
+            _vd = os.path.join(ROOT, "v7")
+            if os.path.isdir(_vd):
+                for _f in os.listdir(_vd):                       # ملف .py قديم لم يعد في الأرشيف (مثل وحدات محذوفة) يُزال فلا يبقى كوداً ميتاً
+                    if _f.endswith(".py") and _f not in _names:
+                        try:
+                            os.remove(os.path.join(_vd, _f))
+                        except OSError:
+                            pass
             _zf.extractall(ROOT)
         try:
             with open(_mark, "w", encoding="utf-8") as _fm:
@@ -167,12 +176,12 @@ def _trend_gate(cfg, data_dir, feed, it, sig, tc, now):
     return True, text, sg
 
 
-TITLES = {"bottom": "🎣 صيد قاع", "bounce": "🧱 ارتداد من دعم"}
+TITLES = {"bottom": "🎣 صيد قاع"}
 DISCLAIMER = "⚠️ توصية احتمالية ولا تضمن الربح، وليست أمر تنفيذ؛ التزم بالوقف ولا تتجاوز المخاطرة المقترحة."
 # (أرقام الاختبار التاريخي محفوظة في التوثيق والتقارير فقط، ولا تظهر في رسائل Telegram بطلب المستخدم)
 BOTTOM_EVIDENCE = "اختباري: توافق المؤشرات على بيانات تاريخية حقيقية لم يربح بعد التكاليف (PF≈0.83)."
 
-EVIDENCE = {"bottom": BOTTOM_EVIDENCE, "bounce": "تجريبية: الاختبار التاريخي لارتداد الدعم خاسر بوضوح (PF≈0.6 على آلاف الصفقات)."}
+EVIDENCE = {"bottom": BOTTOM_EVIDENCE}
 
 
 def _msg(cfg, sym, strat_ar, sig, reasons, sz_line, extra=""):
@@ -182,10 +191,10 @@ def _msg(cfg, sym, strat_ar, sig, reasons, sz_line, extra=""):
 
 
 def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
-    """Indicator-agreement recommendations (recommendation only): kind = bottom | bounce.
+    """Indicator-agreement recommendations (recommendation only): kind = bottom.
     One message per symbol per cooldown; at most `max_per_cycle` per scan (strongest agreement first) to avoid spam."""
     from v7 import bottom_fishing as BF
-    bc = {**BF.DEFAULTS, **(BF.BOUNCE_DEFAULTS if kind == "bounce" else {}), **cfg.get(kind, {})}
+    bc = {**BF.DEFAULTS, **cfg.get(kind, {})}
     if bc["mode"] == "off" or fault:
         return 0
     sp = os.path.join(data_dir, f"{kind}_state.json")
@@ -211,9 +220,6 @@ def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
                 continue
             sig["analysis_txt"] = ntA
             found.append((key, sig, h1))
-    if kind == "bounce" and len(found) >= int(bc.get("cluster_max", 3)):   # هبوط عام: لا نرسل ارتدادات متزامنة
-        print(f"bounce: {len(found)} إشارات في دورة واحدة = هبوط عام، تم تجاهلها")
-        found = []
     found.sort(key=lambda x: (-x[1]["votes"], -x[1]["quote_volume_24h"]))
     rec_d, left_d = _day_budget(st, f"{kind}_day", bc.get("max_per_day", 3), now)
     found = found[:max(0, left_d)]
@@ -229,7 +235,7 @@ def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {bc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
                    "توافق المؤشرات: " + f"{sig['votes']}/7" + ("\n" + "\n".join(f"▫️ لم يتحقق: {AR[n]}" for n in sig["against"]) if sig["against"] else "") + sig.get("analysis_txt", ""))
         send_signal(notifier, sig, txt, f"{kind}:{key}:{sig['signal_ms']}", key)
-        if cfg.get("channel", {}).get("on_signals", True):
+        if cfg.get("charts", {}).get("on_signals", True):
             send_chart(notifier, data_dir, key, h1_, f"chart:{kind}:{key}:{sig['signal_ms']}",
                        levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, sig=sig)
         st[key] = now; sent += 1; rec_d["n"] += 1
@@ -245,14 +251,6 @@ def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
 
 def bottom_step(cfg, fetched, fault, notifier, data_dir, now):
     return _agreement_step("bottom", cfg, fetched, fault, notifier, data_dir, now)
-
-
-def bounce_step(cfg, fetched, fault, notifier, data_dir, now):
-    return _agreement_step("bounce", cfg, fetched, fault, notifier, data_dir, now)
-
-
-CHANNEL_KINDS = {"bounce": "ارتداد من دعم القناة", "channel_breakout": "اختراق الحد العلوي للقناة", "trendline_break": "كسر خط الاتجاه الهابط للأعلى"}
-EVIDENCE["channel"] = "اختبارها على 34 عملة حقيقية لم يربح: الارتداد PF≈0.6 خاسر في كل الفترات، والاختراق PF≈0.8 في التدريب والتحقق (موجب في الفترة الأخيرة فقط)."
 
 
 def _day_budget(st, key, limit, now):
@@ -415,112 +413,29 @@ def send_signal(notifier, sig, text, key, sym):
     return notifier.send(text, key=key, kind="signal", permit=_permit(sig), symbol=sym, idem=idem)
 
 
-def send_chart(notifier, data_dir, sym, df, key, tf="1h", levels=None, head=None, p=None, sig=None, kind="signal"):
-    """يرسم القناة والتحليل ويرسلهما كصورة؛ فشل الرسم لا يوقف البوت."""
+def send_chart(notifier, data_dir, sym, df, key, tf="1h", levels=None, head=None, p=None, sig=None, kind="signal", name=None):
+    """يرسم شارت 1h و4h (v7/ref_strategies.render_chart_png) ويرسله كصورة؛ فشل الرسم لا يوقف البوت. الصورة تحمل تصريح التوصية نفسه."""
     if (sig or {}).get("_idem_dup"):
         return False
     try:
-        from v7 import chart_pro as CP
-        A = CP.analyze(df, p)
-        if not A:
+        from v7 import ref_strategies as R
+        now_ms = int(time.time() * 1000)
+        c1h = R.df_to_candles(df, "1h", now_ms)
+        c4h = R.resample_candles(c1h, 4)
+        if len(c1h) < 60 or len(c4h) < 30:
             return False
-        os.makedirs(os.path.join(data_dir, "charts"), exist_ok=True)
-        path = os.path.join(data_dir, "charts", f"{sym}_{tf}.png")
-        if not CP.render(A, sym, path, tf, levels):
-            print("chart: matplotlib غير متوفر — تخطي الرسم")
-            return False
-        cap = CP.describe(A, sym, tf)
-        cap = (head + "\n" if head else "") + cap
-        if len(cap) <= 1000:
-            return notifier.send_photo(path, cap, key=key, kind=kind, permit=_permit(sig), symbol=sym)
-        ok = notifier.send_photo(path, (head + "\n" if head else "") + cap.split("\n")[0 if not head else 1], key=key, kind=kind, permit=_permit(sig), symbol=sym)
-        notifier.send(cap, key=key + ":txt", kind=kind, permit=_permit(sig), symbol=sym)
-        return ok
+        tf1h, tf4h = R.analyze_timeframe(c1h[-240:], "1h"), R.analyze_timeframe(c4h[-240:], "4h")
+        plan = None
+        if levels:
+            tps = [levels[k] for k in ("tp1", "tp2", "tp3") if levels.get(k)]
+            plan = {"reference_entry": levels["entry"], "stop_loss": levels["stop"], "targets": tps}
+        info = {"score": int(round((sig or {}).get("ref_score", 0))), "quality_label": "إرشادي", "setup_type": (sig or {}).get("ref_setup", "")}
+        path = R.render_chart_png(sym, (sig or {}).get("src", "spot").capitalize(), info, tf4h, tf1h, plan, out_dir=os.path.join(data_dir, "charts"))
+        cap = (head + "\n" if head else "") + R.describe(tf1h, tf4h, sym)
+        return notifier.send_photo(str(path), cap[:1000], key=key, kind=kind, permit=_permit(sig), symbol=sym)
     except Exception as exc:
         print("chart error:", type(exc).__name__, redact(str(exc)))
         return False
-
-
-def channel_step(cfg, fetched, fault, notifier, data_dir, now):
-    """استراتيجية القناة المستقلة (شراء Spot فقط): ارتداد من دعم القناة / اختراق الحد العلوي / كسر خط الاتجاه الهابط."""
-    from v7 import chart_pro as CP
-    cc = {**CP.DEFAULTS, **cfg.get("channel", {})}
-    if cc["mode"] == "off" or fault:
-        return 0
-    sp = os.path.join(data_dir, "channel_state.json")
-    try:
-        with open(sp, encoding="utf-8") as fh:
-            st = json.load(fh)
-    except Exception:
-        st = {}
-    found = []
-    for item, h1, h4, h15, err in fetched:
-        if h1 is None or item["src"] != "spot" or now - st.get(item["symbol"], 0) < cc["cooldown_h"] * 3600:
-            continue
-        try:
-            sig = CP.signal(h1, cc)
-        except Exception:
-            continue
-        if sig and sig["quote_volume_24h"] >= cc["min_quote_volume_usd"]:
-            try:
-                from v7 import strategy_pack as _SP
-                _F = _SP.features(h1.tail(420))
-                if sig["kind"] == "bounce":
-                    from v7 import gates as _G
-                    okg, ro, co = _G.check("channel_bounce", _F, min_confirm=3)
-                    conf, why = (len(ro) + len(co), ro + co) if okg else (0, [])
-                else:
-                    conf, why = _SP.confirmations(_F, len(_F["c"]) - 1, "channel")
-            except Exception:
-                conf, why = 0, []
-            if conf < int(cc["min_confirm"]):
-                continue
-            sig["confirmations"], sig["confirm_list"] = conf, why
-            okA, ntA = _analysis(cfg, data_dir, h1, sig, "channel_" + sig["kind"], item["symbol"], now)
-            if not okA:
-                continue
-            sig["analysis_txt"] = ntA
-            found.append((item["symbol"], sig, h1))
-    nb = sum(1 for f_ in found if f_[1]["kind"] == "bounce")
-    if nb >= int(cc.get("bounce_cluster_max", 3)):          # هبوط عام للسوق: ارتدادات كثيرة معاً = رهان واحد متكرر، فلا نرسلها
-        found = [f_ for f_ in found if f_[1]["kind"] != "bounce"]
-        print(f"channel: {nb} ارتدادات في دورة واحدة = هبوط عام، تم تجاهلها")
-    found.sort(key=lambda x: -x[1]["quote_volume_24h"])
-    sent = 0
-    px = lambda x: f"{x:.6g}"
-    rec_day, left = _day_budget(st, "channel", cc["max_per_day"], now)
-    rec_b, left_b = _day_budget(st, "channel_bounce", cc.get("max_bounce_per_day", 3), now)
-    for key, sig, h1 in found[:int(cc["max_per_cycle"])]:
-        sz = CP.size_usd(sig, cfg["capital_usd"], cc)
-        txt = _msg(cfg, key, f"استراتيجية القناة — {CHANNEL_KINDS[sig['kind']]}", sig, list(sig["confirm_list"])[:3],
-                   f"حجم تقديري: {sz:,.0f}$ (مخاطرة {cc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
-                   f"✅ تأكيد المؤشرات ({sig['confirmations']} شروط متحققة): {'، '.join(sig['confirm_list'])}" + sig.get("analysis_txt", ""))
-        rec = {"symbol": key, "kind": sig["kind"], "mode": cc["mode"], "signal_ms": sig["signal_ms"],
-               **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}}
-        _log(data_dir, "channel_signals.jsonl", rec)
-        st[key] = now
-        if cc["mode"] != "live" or left <= 0 or (sig["kind"] == "bounce" and left_b <= 0):
-            continue
-        if not _global_allow(cfg, data_dir, key, now, "channel"):
-            continue
-        left -= 1; rec_day["n"] += 1
-        if sig["kind"] == "bounce":
-            left_b -= 1; rec_b["n"] += 1
-        send_signal(notifier, sig, txt, f"channel:{key}:{sig['signal_ms']}", key)
-        if cc.get("on_signals", True):
-            send_chart(notifier, data_dir, key, h1, f"channelchart:{key}:{sig['signal_ms']}",
-                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, p=cc, sig=sig)
-        sent += 1
-    try:
-        os.makedirs(data_dir, exist_ok=True)
-        with open(sp, "w", encoding="utf-8") as fh:
-            json.dump(st, fh)
-    except Exception:
-        pass
-    return sent
-
-
-EVIDENCE["gainers"] = "اختبارها على 34 عملة حقيقية لم يربح (PF 0.74–0.87 بعد التكاليف)، والصعود السريع قد ينعكس بسرعة."
 
 
 def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
@@ -567,7 +482,7 @@ def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
                    [f"اختراق أعلى 48 ساعة بحجم {sig['rvol']:.1f}× المعتاد", f"تغيّر 24س {sig['chg24']:+.1f}% (لم يتأخر بعد)", f"RSI {sig['rsi']:.0f}"],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {gc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)", sig.get("analysis_txt", ""))
         send_signal(notifier, sig, txt, f"gainers:{key}:{sig['signal_ms']}", key)
-        if cfg.get("channel", {}).get("on_signals", True):
+        if cfg.get("charts", {}).get("on_signals", True):
             send_chart(notifier, data_dir, key, h1, f"chart:gainers:{key}:{sig['signal_ms']}",
                        levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, sig=sig)
         sent += 1
@@ -581,9 +496,8 @@ def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
 
 
 def chart_step(cfg, E, notifier, data_dir, now):
-    """رسم وتحليل القناة: يومياً للرموز في channel.daily_symbols، وعند الطلب عبر CHART_SYMBOLS (مثال BTCUSDT,ETHUSDT)."""
-    from v7 import chart_pro as CP
-    cc = {**CP.DEFAULTS, **cfg.get("channel", {})}
+    """شارت تحليل (1h/4h): يومياً للرموز في charts.daily_symbols، وعند الطلب عبر CHART_SYMBOLS (مثال BTCUSDT,ETHUSDT). تقرير وليس توصية."""
+    cc = cfg.get("charts", {})
     u = _utc_now()
     wanted = []
     if u.hour >= cfg["telegram"]["daily_report_hour_utc"]:
@@ -593,11 +507,11 @@ def chart_step(cfg, E, notifier, data_dir, now):
     n = 0
     for sym, key in wanted:
         try:
-            df = E.klines({"src": "spot", "symbol": sym}, "1h", 250)
+            df = E.klines({"src": "spot", "symbol": sym}, "1h", 420)
         except Exception as exc:
             print(f"chart {sym}: تعذّر جلب الشموع:", redact(str(exc))[:80])
             continue
-        n += bool(send_chart(notifier, data_dir, sym, df, key, p=cc, kind="report"))      # رسم/تحليل قناة عند الطلب (ليس توصية): لا مستويات دخول/وقف
+        n += bool(send_chart(notifier, data_dir, sym, df, key, kind="report"))      # تحليل عند الطلب (ليس توصية): بلا مستويات دخول/وقف
     return n
 
 
@@ -677,7 +591,7 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {pc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
                    f"✅ تأكيد المؤشرات: {sig['confirmations']} مجموعات مستقلة ({'، '.join(sig['confirm_list'])})" + sig.get("analysis_txt", ""))
         send_signal(notifier, sig, txt, f"pack:{sym}:{name}:{sig['signal_ms']}", sym)
-        if cfg.get("channel", {}).get("on_signals", True):
+        if cfg.get("charts", {}).get("on_signals", True):
             send_chart(notifier, data_dir, sym, h1, f"chart:pack:{sym}:{name}:{sig['signal_ms']}",
                        levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, head=f"📊 {SP.AR[name]}", sig=sig)
         live_n += 1; sent += 1
@@ -687,6 +601,165 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
             json.dump(st, fh)
     except Exception:
         pass
+    return sent
+
+
+REF_EVIDENCE = "منطق منقول من سكربت مرجعي ولم يثبت ربحه باختبار مستقل؛ درجة التوافق الفنية إرشادية وليست احتمال ربح."
+
+
+def _ref_eval(R, rc, feed, item, h1, h4, h15, btc_c, now_ms):
+    """تقييم الاستراتيجيات المرجعية لعملة واحدة (شموع مغلقة فقط). -> (مرشحات، سبب_تخطي). لا يرسل شيئاً ولا يلمس الحالة."""
+    sym = item["symbol"]
+    c1h = R.df_to_candles(h1, "1h", now_ms)
+    c4h = R.df_to_candles(h4, "4h", now_ms) if h4 is not None and len(h4) >= 60 else []
+    if len(c4h) < 50:
+        c4h = R.resample_candles(c1h, 4)
+    if len(c1h) < 100 or len(c4h) < 30:
+        return [], "ref_short_history"
+    tf1h, tf4h = R.analyze_timeframe(c1h[-240:], "1h"), R.analyze_timeframe(c4h[-240:], "4h")
+    lv = feed.depth_levels(item)
+    depth = R.book_metrics({"bids": lv[0], "asks": lv[1]}) if lv else None
+    if depth is None and item["src"] == "spot":
+        return [], "ref_no_depth"                       # Spot: فشل السبريد/العمق أو غياب الدفتر = لا إشارة (لا نتجاوز الفحص)
+    ask = min(a[0] for a in lv[1]) if lv else None      # Alpha بلا دفتر: لا نزعم فحصاً لم يُنجَز (البوابة الموحدة تسجّل سياسة Alpha)
+    memo = {}
+
+    def load_confirm():
+        if "v" not in memo:
+            c15 = R.df_to_candles(h15, "15m", now_ms) if h15 is not None else []
+            d, _ = feed.klines(item, "1d", limit=120)
+            memo["v"] = (c15, R.df_to_candles(d, "1d", now_ms))
+        return memo["v"]
+
+    out, why = [], "ref_no_setup"
+    for name in rc["strategies"]:
+        if name not in R.NAMES:
+            continue
+        if btc_c is not None and not R.market_filter(name, btc_c, c1h):
+            why = "ref_market_filter"
+            continue
+        res = R.evaluate_strategy(name, tf4h, tf1h, depth, load_confirm)
+        if res:
+            info, plan = res
+            out.append({"name": name, "info": info, "plan": plan, "depth": depth, "ask": ask, "tf1h": tf1h, "tf4h": tf4h, "c1h": c1h, "item": item, "h1": h1})
+    return out, why
+
+
+def ref_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
+    """استراتيجيات السكربت المرجعي (trend / bottom / breakout / retest): منطقها المستقل + market_filter + تأكيد الأطر، ثم نفس البوابة الموحدة
+    (_analysis → DEC.decide) وحدود المخاطرة/التهدئة/منع الملاحقة وسجل signals.json، ثم الإرسال بتصريح القرار فقط. شراء Spot/Alpha للتوصية فقط."""
+    from v7 import ref_strategies as R
+    from pathlib import Path
+    rc = R.configure(cfg.get("ref", {}))
+    if rc["mode"] == "off" or fault:
+        return 0
+    feed = _CTX.get("feed")
+    if feed is None:
+        return 0
+    R.ACCOUNT_SIZE = float(cfg.get("ref", {}).get("account_size", cfg["capital_usd"]))
+    R.JOURNAL_FILE = Path(os.path.join(data_dir, rc["journal_file"]))
+    now_ms = int(now * 1000)
+    try:
+        journal = R.load_journal()
+    except Exception as exc:                                        # سجل تالف: خطأ صريح، لا إرسال (حدود الحماية تعتمد عليه)
+        print("ref journal unreadable -> ref step stopped:", type(exc).__name__)
+        return 0
+    R.update_journal(journal, lambda m, sy, iv, n: R.df_to_candles(feed.klines({"src": m.lower(), "symbol": sy}, iv, n)[0], iv, now_ms), now_ms)
+    brake = R.risk_brake(journal)
+    sp = os.path.join(data_dir, "ref_state.json")
+    try:
+        with open(sp, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except Exception:
+        st = {}
+    bdf, _ = feed.klines({"src": "spot", "symbol": "BTCUSDT"}, "1h")
+    btc_c = R.df_to_candles(bdf, "1h", now_ms) or None
+    stats = collections.Counter()
+    items = [x for x in fetched if x[1] is not None and not R.is_excluded(x[0]["symbol"], rc["skip_symbols"])]
+
+    def work(x):
+        item, h1, h4, h15, err = x
+        try:
+            return _ref_eval(R, rc, feed, item, h1, h4, h15, btc_c, now_ms)
+        except Exception as exc:
+            return [], "ref_error:" + type(exc).__name__
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        results = list(ex.map(work, items))
+    cands = []
+    for out, why in results:
+        if not out:
+            stats[why] += 1
+        cands += out
+    best = {}
+    for c in cands:                                                 # عملة واحدة = أعلى درجة بين الاستراتيجيات الأربع
+        k = c["item"]["symbol"]
+        if k not in best or c["info"]["score"] > best[k]["info"]["score"]:
+            best[k] = c
+    sent = 0
+    live_n = 0
+    rec_day, left = _day_budget(st, "ref", rc["max_per_day"], now)
+    for c in sorted(best.values(), key=lambda z: -z["info"]["score"]):
+        item, name, info, plan = c["item"], c["name"], c["info"], c["plan"]
+        sym = item["symbol"]
+        skey = f"{item['src']}:{sym}"
+        if R.should_suppress_alert(st, skey, info["setup_type"], plan["reference_entry"]):
+            stats["ref_cooldown"] += 1
+            continue
+        if c["ask"] is not None and not R.chase_ok(c["ask"], plan):
+            stats["ref_chase"] += 1
+            continue
+        c1h = c["c1h"]
+        sig = {"entry": plan["reference_entry"], "stop": plan["stop_loss"], "tp1": plan["targets"][0], "tp2": plan["targets"][1],
+               "tp3": plan["targets"][2] if len(plan["targets"]) > 2 else plan["targets"][1],
+               "risk_pct_price": plan["risk_pct"], "signal_ms": int(c1h[-1]["open_time"]), "src": item["src"],
+               "quote_volume_24h": float(sum(x["quote_volume"] for x in c1h[-24:])), "ref_score": info["score"], "ref_setup": info["setup_type"],
+               "rr": plan["rr_ratios"]}
+        okA, ntA = _analysis(cfg, data_dir, c["h1"], sig, "ref_" + name, sym, now)
+        if not okA:
+            stats["ref_gate_rejected"] += 1
+            continue
+        sig["analysis_txt"] = ntA
+        mode = rc["mode"]
+        _log(data_dir, "ref_signals.jsonl", {"symbol": sym, "market": item["src"], "strategy": name, "mode": mode, "score": info["score"], "signal_ms": sig["signal_ms"],
+                                           **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}})
+        st[skey] = {"timestamp": now, "price": plan["reference_entry"], "setup_type": info["setup_type"]}
+        will_send = mode == "live" and live_n < int(rc["max_per_cycle"]) and left > 0 and brake is None
+        if will_send and not _global_allow(cfg, data_dir, sym, now, "ref_" + name):
+            will_send = False
+        cand = {"state_key": f"{skey}:{name}:{sig['signal_ms']}", "market": item["src"].capitalize(), "symbol": sym, "price": plan["reference_entry"],
+                "score_info": {**info, "strategy": name}, "risk_plan": plan}
+        try:
+            R.journal_add(journal, cand, will_send, info["setup_type"])
+        except Exception as exc:
+            print("ref journal add failed:", type(exc).__name__)
+        if paper is not None:
+            try:
+                paper.register(item, {**{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, "etype": "immediate", "price": sig["entry"],
+                                      "cost_pct": float(cfg["risk"]["fee_roundtrip_pct"]) + 0.05, "strategy": R.STRATEGY_LABELS[name],
+                                      "strategy_key": f"ref_{name}", "mode": mode}, sig["signal_ms"], meta={"ref": name})
+            except Exception as exc:
+                print("ref paper register failed:", type(exc).__name__)
+        if not will_send:
+            stats["ref_not_sent_" + ("brake" if brake else "paper_or_limit")] += 1
+            continue
+        left -= 1; rec_day["n"] += 1; live_n += 1
+        sz = R.position_size(plan["risk_pct"]) * (R.BREAKOUT_SIZE_FACTOR if name in ("breakout", "retest") else 1.0)
+        txt = _msg(cfg, sym, f"{R.STRATEGY_LABELS[name]} (مرجعي/{item['src']})", sig, list(info["top_factors"])[:3],
+                   f"حجم تقديري: {sz:,.0f}$ (مخاطرة {R.RISK_PER_TRADE_PCT}% من {R.ACCOUNT_SIZE:,.0f}$)",
+                   f"🧮 توافق فني إرشادي {info['score']}/100 ({info['quality_label']}) — ليس احتمال ربح\n{REF_EVIDENCE}" + sig.get("analysis_txt", ""))
+        send_signal(notifier, sig, txt, f"ref:{sym}:{name}:{sig['signal_ms']}", sym)
+        if cfg.get("charts", {}).get("on_signals", True):
+            send_chart(notifier, data_dir, sym, c["h1"], f"chart:ref:{sym}:{name}:{sig['signal_ms']}",
+                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, head=f"📊 {R.STRATEGY_LABELS[name]}", sig=sig)
+        sent += 1
+    try:
+        R.save_journal(journal)
+        os.makedirs(data_dir, exist_ok=True)
+        with open(sp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception as exc:
+        print("ref state save failed:", type(exc).__name__)
+    print(f"V7 ref[{rc['mode']}] candidates={len(best)} sent={sent} brake={brake} | {dict(stats)}")
     return sent
 
 
@@ -1021,7 +1094,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
         sid = f"{item['src']}:{item['symbol']}:{sid_ms}"
         if cfg["telegram"]["send_new"]:
             send_signal(notifier, sg, text, f"new:{sid}", item["symbol"])
-            if cfg.get("channel", {}).get("on_signals", True):
+            if cfg.get("charts", {}).get("on_signals", True):
                 send_chart(notifier, data_dir, item["symbol"], D["_h1"], f"chart:{sid}",
                            levels={k: s[k] for k in ("entry", "stop", "tp1", "tp2", "tp3") if isinstance(s.get(k), (int, float))}, sig=sg)
         tracker.register(item, s, sid_ms, meta={"v7_score": s["v7_score"], "would_reject": [c for c, _ in D["would_reject"]]})
@@ -1070,24 +1143,24 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
     except Exception as exc:
         print("status write failed:", redact(str(exc)))
     try:
-        bsent = (bottom_step(cfg, fetched, fault, notifier, data_dir, now) + bounce_step(cfg, fetched, fault, notifier, data_dir, now)) if MODE != "off" else 0
+        bsent = bottom_step(cfg, fetched, fault, notifier, data_dir, now) if MODE != "off" else 0
     except Exception as exc:
         bsent = 0; print("bottom step error:", redact(type(exc).__name__))
     csent = 0
     try:
         if MODE != "off":
-            csent = channel_step(cfg, fetched, fault, notifier, data_dir, now)
+            csent = ref_step(cfg, fetched, fault, notifier, data_dir, now, paper)
             csent += pack_step(cfg, fetched, fault, notifier, data_dir, now, paper)
             csent += gainers_step(cfg, fetched, fault, notifier, data_dir, now)
             chart_step(cfg, E, notifier, data_dir, now)
     except Exception as exc:
-        print("channel step error:", redact(type(exc).__name__), redact(str(exc))[:120])
+        print("extra strategies step error:", redact(type(exc).__name__), redact(str(exc))[:120])
     try:
         _post_cycle(cfg, data_dir, ctx, notifier, now, len(ready), len(universe), stats, fault, sent + bsent + csent)
     except Exception as exc:
         print("post-cycle error:", redact(type(exc).__name__), redact(str(exc))[:100])
     _CTX["ctx"] = None
-    print(f"V7[{MODE}] bottom_sent={bsent} channel+pack_sent={csent} scanned {len(ready)}/{len(universe)} | issued {sent} | {dict(stats)} | {time.time() - t0:.0f}s")
+    print(f"V7[{MODE}] bottom_sent={bsent} ref+pack_sent={csent} scanned {len(ready)}/{len(universe)} | issued {sent} | {dict(stats)} | {time.time() - t0:.0f}s")
     return {"scanned": len(ready), "issued": sent, "stats": dict(stats)}
 
 
