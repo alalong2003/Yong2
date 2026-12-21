@@ -1,7 +1,7 @@
 name: binance-bot-v7
 on:
   schedule:
-    - cron: "7,37 * * * *"
+    - cron: "13,43 * * * *"
   workflow_dispatch:
     inputs:
       chart_symbols:
