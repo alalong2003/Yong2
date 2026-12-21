@@ -42,6 +42,7 @@ from v7.scoring import Calibrator
 from v7.signal_engine import SignalEngine
 from v7.telegram_notifier import Notifier, format_signal, format_event, format_daily_report, format_risk_alert
 from v7 import reporting
+from v7 import ops_report as OPS
 
 MODE = os.getenv("V7_MODE", os.getenv("V6_MODE", "on")).strip().lower()          # off | shadow | on
 if MODE not in ("off", "shadow", "on"):
@@ -82,43 +83,88 @@ def _log(data_dir, name, rec):
 
 
 def trend_step(cfg, feed, universe, btc_daily, notifier, data_dir, now, scan_new=True):
-    """V7 daily trend module (paper by default). Runs once per closed UTC day."""
+    """وحدة الاتجاه اليومي (paper افتراضياً). تعمل مرة لكل يوم UTC مكتمل، على شموع يومية مغلقة فقط.
+    * فشل البيانات الأساسية (BTC اليومي أو نسبة عالية من الرموز) لا يُسجَّل اليوم كمُعالَج: تُعاد المحاولة في الدورة التالية.
+    * وقت آخر فحص (last_check_ts) منفصل عن آخر يوم مكتمل تم تحليله (last_closed_day_done).
+    * في وضع live: كل توصية جديدة تمر عبر بوابة القرار الموحّدة (_analysis → DEC.decide) وتُرسل بتصريحها فقط."""
     from v7 import trend_daily as TD
     tc = {**TD.DEFAULTS, **cfg.get("trend", {})}
     if tc["mode"] == "off":
         return {}
     day = int(now // 86400)
+    last_closed_ms = (day - 1) * 86_400_000                     # open time لآخر شمعة يومية مغلقة
     book = TD.TrendBook(data_dir)
-    if book.s.get("last_day") == day:
+    book.s["last_check_ts"] = int(now)
+    if book.s.get("last_closed_day_done") == last_closed_ms:
+        book.save()
         return {}
-    bull = TD.btc_bull(btc_daily, cfg.get("macro_gate", {}).get("ema_days", 200))
+    ema_days = cfg.get("macro_gate", {}).get("ema_days", 200)
+    btc_ok = btc_daily is not None and len(btc_daily) >= ema_days + 5 and int(btc_daily.t.iloc[-1]) == last_closed_ms
+    fails, total = 0, 0
     new, closed_now = [], []
     for sym, pos in list(book.s["open"].items()):
+        total += 1
         df, _ = feed.klines({"src": "spot", "symbol": sym}, "1d", limit=260)
-        if df is None:
+        if df is None or not len(df) or int(df.t.iloc[-1]) != last_closed_ms:
+            fails += 1                                           # بيانات غائبة/قديمة: لا نحكم على المركز اليوم
             continue
         pos2, rec = TD.manage(pos, df, tc)
         if rec:
-            book.s["closed"].append(rec); del book.s["open"][sym]; closed_now.append(rec)
-    if scan_new and bull:
+            book.s["closed"].append(rec); del book.s["open"][sym]; closed_now.append(dict(rec, _sent=bool(pos.get("sent"))))
+        else:
+            book.s["open"][sym] = pos2                           # حفظ المركز المحدَّث (كان pos2 يُهمَل)
+    bull = TD.btc_bull(btc_daily, ema_days) if btc_ok else False
+    gate_rejected = 0
+    if scan_new and btc_ok and bull:
         items = [i for i in universe if i["src"] == "spot" and i["symbol"] not in ("BTCUSDT",) and i["symbol"] not in book.s["open"]]
         items = sorted(items, key=lambda i: -(i.get("vol") or 0))[:int(tc["max_universe"])]
         for it in items:
+            total += 1
             df, _ = feed.klines(it, "1d", limit=260)
-            sig = TD.entry_signal(df, bull, tc) if df is not None else None
-            if sig:
-                sig.update(symbol=it["symbol"], opened_day_ms=int(df.t.iloc[-1]))
-                book.s["open"][it["symbol"]] = sig; new.append(sig)
-    book.s["last_day"] = day
+            if df is None or not len(df) or int(df.t.iloc[-1]) != last_closed_ms:
+                fails += 1
+                continue
+            sig = TD.entry_signal(df, bull, tc)
+            if not sig:
+                continue
+            sig.update(symbol=it["symbol"], opened_day_ms=int(df.t.iloc[-1]), last_checked_ms=int(df.t.iloc[-1]))
+            if tc["mode"] == "live":
+                okg, text, sg = _trend_gate(cfg, data_dir, feed, it, sig, tc, now)
+                if not okg:
+                    gate_rejected += 1
+                    continue                                     # مرفوضة من البوابة: لا تُرسل ولا تُفتح كتوصية حية
+                sig["sent"] = True
+                send_signal(notifier, sg, text, f"trend:{it['symbol']}:{day}", it["symbol"])
+            book.s["open"][it["symbol"]] = sig; new.append(sig)
+    complete = btc_ok and (total == 0 or fails / total <= float(tc.get("max_fail_ratio", 0.2))) and not (scan_new and not btc_ok)
+    if complete:
+        book.s["last_closed_day_done"] = last_closed_ms
+        book.s["last_day"] = day
     book.save()
-    if tc["mode"] == "live" and (new or closed_now):
-        for s_ in new:
-            notifier.send(f"📈 اتجاه يومي (توصية فقط): {s_['symbol']}\nسعر الإشارة {s_['entry_ref']:.6g} | وقف {s_['stop']:.6g} ({s_['risk_pct']:.1f}%)\nالخروج: إغلاق يومي تحت أدنى {tc['M']} أيام أو الوقف.", key=f"trend:{s_['symbol']}:{day}")
+    if tc["mode"] == "live":
         for r_ in closed_now:
-            notifier.send(f"📉 إغلاق اتجاه يومي: {r_['symbol']} ({r_['reason']}) {r_['ret_pct']:+.1f}%", key=f"trendx:{r_['symbol']}:{day}")
-    print(f"V7 trend[{tc['mode']}] bull={bull} new={[x['symbol'] for x in new]} closed={[x['symbol'] for x in closed_now]} | {book.summary()}")
-    return {"trend_new": len(new), "trend_closed": len(closed_now)}
+            if r_.get("_sent"):                                  # أحداث متابعة لتوصية أُرسلت فعلاً فقط
+                notifier.send(f"📉 إغلاق اتجاه يومي: {r_['symbol']} ({r_['reason']}) {r_['ret_pct']:+.1f}%", key=f"trendx:{r_['symbol']}:{day}", kind="event")
+    status = "ok" if complete else ("btc_daily_unavailable" if not btc_ok else "partial_data_retry")
+    print(f"V7 trend[{tc['mode']}] status={status} bull={bull} new={[x['symbol'] for x in new]} closed={[x['symbol'] for x in closed_now]} gate_rejected={gate_rejected} fails={fails}/{total} | {book.summary()}")
+    return {"trend_new": len(new), "trend_closed": len(closed_now), "trend_status": status}
 
+
+def _trend_gate(cfg, data_dir, feed, it, sig, tc, now):
+    """توصية الاتجاه اليومي → بوابة القرار الموحّدة. الأهداف مرجعية لقياس R/R فقط؛ الخروج الفعلي بقاعدة الأدنى اليومي أو الوقف."""
+    h1, _ = feed.klines(it, "1h")
+    if h1 is None:
+        return False, "", {}
+    risk = sig["entry_ref"] - sig["stop"]
+    close_ms = (int(now // 86400)) * 86_400_000
+    sg = {"entry": sig["entry_ref"], "stop": sig["stop"], "tp1": sig["entry_ref"] + 2 * risk, "tp2": sig["entry_ref"] + 3 * risk, "tp3": sig["entry_ref"] + 5 * risk,
+          "signal_ms": close_ms - 86_400_000, "close_ms": close_ms, "max_age_min": 360, "no_book": False}
+    okA, nt = _analysis(cfg, data_dir, h1, sg, "trend_daily", it["symbol"], now)
+    if not okA:
+        return False, "", sg
+    text = _msg(cfg, it["symbol"], "اتجاه يومي (Trend Daily)", sg, [f"إغلاق يومي فوق أعلى {tc['N']} يوماً وفوق EMA{tc['ema_trend']}", "BTC اليومي فوق EMA200"],
+                "", f"الخروج: إغلاق يومي تحت أدنى {tc['M']} أيام أو الوقف. (الأهداف المعروضة مرجعية فقط)" + nt)
+    return True, text, sg
 
 
 TITLES = {"bottom": "🎣 صيد قاع", "bounce": "🧱 ارتداد من دعم"}
@@ -182,10 +228,10 @@ def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
         txt = _msg(cfg, key, TITLES[kind], sig, [f"{AR[n]}" for n in sig["agree"]][:3],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {bc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
                    "توافق المؤشرات: " + f"{sig['votes']}/7" + ("\n" + "\n".join(f"▫️ لم يتحقق: {AR[n]}" for n in sig["against"]) if sig["against"] else "") + sig.get("analysis_txt", ""))
-        notifier.send(txt, key=f"{kind}:{key}:{sig['signal_ms']}")
+        send_signal(notifier, sig, txt, f"{kind}:{key}:{sig['signal_ms']}", key)
         if cfg.get("channel", {}).get("on_signals", True):
             send_chart(notifier, data_dir, key, h1_, f"chart:{kind}:{key}:{sig['signal_ms']}",
-                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")})
+                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, sig=sig)
         st[key] = now; sent += 1; rec_d["n"] += 1
         _log(data_dir, f"{kind}_signals.jsonl", {"symbol": key, "signal_ms": sig["signal_ms"], **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}})
     try:
@@ -272,8 +318,15 @@ def _book_check(cfg, fg, sig, sym, risk_frac):
     """دفتر الأوامر: سبريد/عمق/جدران بيع/انزلاق. إن تعذّر الجلب: لا حجب (إلا إذا require_orderbook) مع تنبيه في الرسالة."""
     from v7 import sr_liquidity as SR
     fetch = _BOOK["fetch"]
-    if fetch is None or sig.get("no_book"):
-        return True, [], []
+    if sig.get("no_book"):
+        # سياسة مصدر Binance Alpha: لا يوجد دفتر أوامر عام موثوق؛ لا ندّعي فحص السبريد/العمق. الحماية الوحيدة المطبّقة هنا حد السيولة 24س + الدعم/المقاومة.
+        sig["_book_policy"] = "alpha_no_orderbook"
+        return True, ["📖 Alpha: لا يتوفر دفتر أوامر من هذا المصدر — لم يُفحص السبريد/العمق (اكتُفي بحد السيولة 24س)"], []
+    if fetch is None:
+        sig["_book_policy"] = "spot_fetch_unavailable"
+        if fg.get("require_orderbook", True):
+            return False, [], ["دفتر الأوامر غير متاح (مصدر الجلب غير مهيأ) — لا توصية بلا فحص السيولة والعمق"]
+        return True, ["📖 دفتر الأوامر غير متاح الآن (لم يُفحص)"], []
     bp = {**SR.BOOK_DEFAULTS, **{k: fg[k] for k in SR.BOOK_DEFAULTS if k in fg}}
     try:
         bk = fetch(sym)
@@ -289,7 +342,30 @@ def _book_check(cfg, fg, sig, sym, risk_frac):
         return True, ["📖 دفتر الأوامر غير متاح الآن (لم يُحجب القرار بسببه)"], []
 
 
-_CTX = {"ctx": None}             # سياق الدورة للمحرك الموحّد (إطارات الأسواق، القوة النسبية، المقبول في الدورة)
+_CTX = {"ctx": None, "tracker": None}             # سياق الدورة للمحرك الموحّد (إطارات الأسواق، القوة النسبية، المقبول في الدورة)
+
+
+def _risk_check(cfg, sym, sig, now):
+    """حدود مخاطر المحفظة لكل الاستراتيجيات (v7/portfolio_risk.py) -> (ok|None, نص). None = تعذّر الفحص (يُعامل كفشل)."""
+    from v7 import portfolio_risk as PR
+    tr = _CTX.get("tracker")
+    if tr is None:
+        from v7 import send_gate as SG
+        return (True, "فحص المحفظة غير مفعّل خارج دورة المسح (اختبار)") if SG.non_production() else (None, "متتبّع التوصيات غير متاح")
+    entry, stop = float(sig["entry"]), float(sig["stop"])
+    cap, r = float(cfg["capital_usd"]), cfg["risk"]
+    risk_usd = float(sig.get("risk_usd") or cap * float(r["risk_pct"]) / 100)
+    frac = max((entry - stop) / entry, 1e-6) + float(r["fee_roundtrip_pct"]) / 100
+    size_usd = float(sig.get("size_usd") or min(risk_usd / frac, cap * float(r["max_position_pct_of_capital"]) / 100))
+    frames = (_CTX.get("ctx") or {}).get("frames", {})
+
+    def corr(a, b):
+        try:
+            fa, fb = frames.get(a), frames.get(b)
+            return None if fa is None or fb is None else return_correlation(fa[0].close, fb[0].close)
+        except Exception:
+            return None
+    return PR.check(cfg, sym, {"risk_usd": risk_usd, "size_usd": size_usd}, tr.active_for_portfolio(), tr.closed(), int(now * 1000), corr)
 
 
 def _analysis(cfg, data_dir, h1, sig, name, sym, now=None):
@@ -298,12 +374,18 @@ def _analysis(cfg, data_dir, h1, sig, name, sym, now=None):
     from v7 import decision as DEC, sr_liquidity as SR
     d = DEC.dcfg(cfg)
     fg = {**SR.DEFAULTS, **cfg.get("final_gate", {})}
-    if not d.get("enabled", True) or os.getenv("V7_FINAL_GATE", "on").lower() == "off":     # الإيقاف بالبيئة للاختبارات الآلية فقط
+    if not d.get("enabled", True) or os.getenv("V7_FINAL_GATE", "on").lower() == "off":
+        from v7 import send_gate as SG
+        if not SG.non_production():                        # الإنتاج: تعطيل البوابة لا يمرّر أي توصية (والتشغيل أصلاً يتوقف في assert_production_ready)
+            print("decision gate disabled in production -> recommendation rejected")
+            return False, ""
+        sig["_dec"] = {"permit": SG.issue(sym, name), "test_bypass": True}                    # بيئة اختبار منفصلة فقط (V7_ENV=test|lab)
         return True, ""
     try:
         res = DEC.decide(cfg, data_dir, _CTX["ctx"], sig, name, sym, h1, now=now or time.time(),
                          book_check=lambda s, sy, rf, w: _book_check(cfg, fg, w, sy, rf),
-                         dup_check=lambda sy: _global_peek(cfg, data_dir, sy, now or time.time()))
+                         dup_check=lambda sy: _global_peek(cfg, data_dir, sy, now or time.time()),
+                         risk_check=lambda sy, w: _risk_check(cfg, sy, w, now or time.time()))
     except Exception as exc:
         print("decision error:", type(exc).__name__, redact(str(exc))[:80])
         if _CTX["ctx"] is not None:
@@ -315,8 +397,28 @@ def _analysis(cfg, data_dir, h1, sig, name, sym, now=None):
     return True, res["text"]
 
 
-def send_chart(notifier, data_dir, sym, df, key, tf="1h", levels=None, head=None, p=None):
+def _permit(sig):
+    return ((sig or {}).get("_dec") or {}).get("permit")
+
+
+def idem_key(sym, sig):
+    """مفتاح ثابت للتوصية: (عملة، شمعة الإشارة، اتجاه). مستقل عن اسم الاستراتيجية فلا تتكرر الحركة نفسها باسم مختلف."""
+    import hashlib
+    return hashlib.sha1(f"{sym}|{sig.get('signal_ms') or sig.get('close_ms')}|BUY".encode()).hexdigest()[:20]
+
+
+def send_signal(notifier, sig, text, key, sym):
+    """المسار الوحيد لإرسال توصية: يحمل تصريح DEC.decide؛ البوابة المركزية في Notifier تحجب كل ما بلا تصريح (وكل شيء في shadow)."""
+    idem = "idem:" + idem_key(sym, sig)
+    if idem in getattr(notifier, "sent", ()):
+        sig["_idem_dup"] = True
+    return notifier.send(text, key=key, kind="signal", permit=_permit(sig), symbol=sym, idem=idem)
+
+
+def send_chart(notifier, data_dir, sym, df, key, tf="1h", levels=None, head=None, p=None, sig=None, kind="signal"):
     """يرسم القناة والتحليل ويرسلهما كصورة؛ فشل الرسم لا يوقف البوت."""
+    if (sig or {}).get("_idem_dup"):
+        return False
     try:
         from v7 import chart_pro as CP
         A = CP.analyze(df, p)
@@ -330,9 +432,9 @@ def send_chart(notifier, data_dir, sym, df, key, tf="1h", levels=None, head=None
         cap = CP.describe(A, sym, tf)
         cap = (head + "\n" if head else "") + cap
         if len(cap) <= 1000:
-            return notifier.send_photo(path, cap, key=key)
-        ok = notifier.send_photo(path, (head + "\n" if head else "") + cap.split("\n")[0 if not head else 1], key=key)
-        notifier.send(cap, key=key + ":txt")
+            return notifier.send_photo(path, cap, key=key, kind=kind, permit=_permit(sig), symbol=sym)
+        ok = notifier.send_photo(path, (head + "\n" if head else "") + cap.split("\n")[0 if not head else 1], key=key, kind=kind, permit=_permit(sig), symbol=sym)
+        notifier.send(cap, key=key + ":txt", kind=kind, permit=_permit(sig), symbol=sym)
         return ok
     except Exception as exc:
         print("chart error:", type(exc).__name__, redact(str(exc)))
@@ -404,10 +506,10 @@ def channel_step(cfg, fetched, fault, notifier, data_dir, now):
         left -= 1; rec_day["n"] += 1
         if sig["kind"] == "bounce":
             left_b -= 1; rec_b["n"] += 1
-        notifier.send(txt, key=f"channel:{key}:{sig['signal_ms']}")
+        send_signal(notifier, sig, txt, f"channel:{key}:{sig['signal_ms']}", key)
         if cc.get("on_signals", True):
             send_chart(notifier, data_dir, key, h1, f"channelchart:{key}:{sig['signal_ms']}",
-                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, p=cc)
+                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, p=cc, sig=sig)
         sent += 1
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -464,10 +566,10 @@ def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
         txt = _msg(cfg, key, "اصطياد الصاعدين مبكراً", sig,
                    [f"اختراق أعلى 48 ساعة بحجم {sig['rvol']:.1f}× المعتاد", f"تغيّر 24س {sig['chg24']:+.1f}% (لم يتأخر بعد)", f"RSI {sig['rsi']:.0f}"],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {gc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)", sig.get("analysis_txt", ""))
-        notifier.send(txt, key=f"gainers:{key}:{sig['signal_ms']}")
+        send_signal(notifier, sig, txt, f"gainers:{key}:{sig['signal_ms']}", key)
         if cfg.get("channel", {}).get("on_signals", True):
             send_chart(notifier, data_dir, key, h1, f"chart:gainers:{key}:{sig['signal_ms']}",
-                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")})
+                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, sig=sig)
         sent += 1
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -495,7 +597,7 @@ def chart_step(cfg, E, notifier, data_dir, now):
         except Exception as exc:
             print(f"chart {sym}: تعذّر جلب الشموع:", redact(str(exc))[:80])
             continue
-        n += bool(send_chart(notifier, data_dir, sym, df, key, p=cc))
+        n += bool(send_chart(notifier, data_dir, sym, df, key, p=cc, kind="report"))      # رسم/تحليل قناة عند الطلب (ليس توصية): لا مستويات دخول/وقف
     return n
 
 
@@ -574,10 +676,10 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
         txt = _msg(cfg, sym, f"{SP.AR[name]} ({name})", sig, list(sig["reasons"])[:3],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {pc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
                    f"✅ تأكيد المؤشرات: {sig['confirmations']} مجموعات مستقلة ({'، '.join(sig['confirm_list'])})" + sig.get("analysis_txt", ""))
-        notifier.send(txt, key=f"pack:{sym}:{name}:{sig['signal_ms']}")
+        send_signal(notifier, sig, txt, f"pack:{sym}:{name}:{sig['signal_ms']}", sym)
         if cfg.get("channel", {}).get("on_signals", True):
             send_chart(notifier, data_dir, sym, h1, f"chart:pack:{sym}:{name}:{sig['signal_ms']}",
-                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, head=f"📊 {SP.AR[name]}")
+                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, head=f"📊 {SP.AR[name]}", sig=sig)
         live_n += 1; sent += 1
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -608,17 +710,28 @@ def _post_cycle(cfg, data_dir, ctx, notifier, now, n_ready, n_universe, stats, f
             sm = NT.summarize(data_dir, hrs, now)
             txt = NT.report_text(sm, hrs)
             if txt:
-                notifier.send(txt, key=f"notrade:{slot}")
+                notifier.send(txt, key=f"notrade:{slot}", kind="report")
     u = dt.datetime.fromtimestamp(now, dt.timezone.utc)
     if DEC.mode(d, "strategy_performance") != "off" and u.weekday() == int(d["weekly_report_dow"]) and u.hour >= 8:
         txt = SPF.weekly_report(data_dir, d["strategy_performance"])
-        notifier.send(txt, key=f"weekly:{u.strftime('%G-%V')}")
+        notifier.send(txt, key=f"weekly:{u.strftime('%G-%V')}", kind="report")
     if ctx is not None and DEC.mode(d, "decision_intel") != "off" and (ctx.get("accepted_rows") or ctx.get("rejected_rows")):
         from v7 import decision_intel as DI
         rej = sorted(ctx.get("rejected_rows", []), key=lambda r: -(r.get("score") or 0))
         _log(data_dir, "decision_log.jsonl", {"ts": int(now), "accepted": ctx.get("accepted_rows", []), "rejected_top": DI.rejected_summary(rej, 10),
                                               "n_rejected": len(rej)})
     HK.run(data_dir, d.get("housekeeping"), now)
+    feed = _CTX.get("feed")
+    ee = int((ctx or {}).get("engine_errors", 0))
+    OPS.record_cycle(data_dir, {"ts": int(now), "mode": MODE, "universe": n_universe, "scanned": n_ready, "candidates": (ctx or {}).get("candidates", 0),
+                                "accepted": (ctx or {}).get("accepted_n", 0), "rejected": len((ctx or {}).get("rejected_rows", [])),
+                                "reasons": dict(collections.Counter(r["cat"] for r in (ctx or {}).get("rejected_rows", []))),
+                                "data_errors": getattr(feed, "failures", 0), "skipped": int(stats.get("no_data", 0)) + getattr(feed, "skipped", 0),
+                                "rate_limited": getattr(feed, "rate_limited", 0), "pressure": getattr(feed, "pressure", False), "engine_errors": ee,
+                                "fault": bool(fault), "engines": OPS.engine_status(d, (ctx or {}).get("feature_errors"), (ctx or {}).get("deriv_dead", False))})
+    if ee and cfg["telegram"]["risk_alert"]:
+        bad = ", ".join(f"{k}×{v}" for k, v in ((ctx or {}).get("feature_errors") or {}).items()) or "غير محدد"
+        notifier.send(format_risk_alert("محرك", f"أخطاء داخلية في المحرك هذه الدورة ({bad}). القرارات المتأثرة اتُّخذت بأمان (عامل غير متاح لا يُحتسب نجاحاً)."), key=f"engerr:{int(now // 3600)}", kind="risk")
 
 
 def _patch_tb(E):
@@ -642,12 +755,24 @@ def _patch_tb(E):
 
 
 def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=None):
+    from v7 import send_gate as SG
+    SG.configure(MODE)                                           # يُفعِّل حجب shadow وقاعدة «لا توصية بلا تصريح» في طبقة الإشعارات
+    SG.assert_production_ready(cfg, MODE)                        # الإنتاج لا يعطّل مرحلة إلزامية (وإلا SystemExit)
     t0 = time.time()
     now = now or time.time()
-    feed = feed or DataFeed(E, max_fail_ratio=cfg["data_quality"]["max_fail_ratio"], min_requests=cfg["data_quality"]["min_requests"])
+    dq_ = cfg["data_quality"]
+    feed = feed or DataFeed(E, max_fail_ratio=dq_["max_fail_ratio"], min_requests=dq_["min_requests"], retries=int(dq_.get("api_retries", 1)),
+                            backoff_s=float(dq_.get("api_backoff_s", 1.0)), pressure_hits=int(dq_.get("api_pressure_hits", 3)))
     _patch_tb(E)
     feed.new_cycle()
     notifier = notifier or Notifier(os.getenv("TELEGRAM_TOKEN", ""), os.getenv("TELEGRAM_CHAT_ID", ""), data_dir, cfg)
+    try:                                                         # تنبيه توقف المحرك/الجدولة: لا دورات مسجّلة منذ مدة طويلة
+        wd = OPS.watchdog(data_dir, now, int(cfg.get("ops", {}).get("max_gap_min", 120)))
+        if wd:
+            notifier.send(format_risk_alert("توقف المحرك", wd), key=f"watchdog:{int(now // 3600)}", kind="risk")
+    except Exception as exc:
+        print("watchdog error:", redact(type(exc).__name__))
+    _CTX["feed"] = feed
     tracker = LiveTracker(data_dir, cfg, source="live")
     paper = LiveTracker(data_dir, cfg, source="paper")           # untested strategies (confluence in `paper` mode) are only tracked here
     sig_engine = SignalEngine(cfg, E, cal)
@@ -665,7 +790,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
         return df
     for sid, typ, ts, val, rec in tracker.update(fetch_bars):
         if notifier.event_enabled(typ):
-            notifier.send(format_event(typ, rec, val), key=f"{sid}:{typ}")
+            notifier.send(format_event(typ, rec, val), key=f"{sid}:{typ}", kind="event")
 
     paper.update(fetch_bars)                                     # paper outcomes are recorded, never sent
 
@@ -674,6 +799,22 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
     b1, e1 = feed.klines(btc_item, "1h")
     b4, e4 = feed.klines(btc_item, "4h")
     btc_v5 = btc6 = None
+    # ---- BTC Market Safety: سياق السوق غير المكتمل أو القديم = لا توصيات جديدة (ويُميَّز عطل المصدر عن عدم تحقق شرط السوق)
+    now_ms = int(now * 1000)
+    for tf_, df_, err_, step_ in (("1h", b1, e1, 3_600_000), ("4h", b4, e4, 14_400_000)):
+        why_ = None
+        if df_ is None or len(df_) < 6:
+            why_ = f"بيانات BTC {tf_} غير متاحة" + (f" ({err_})" if err_ else "")
+        elif now_ms - (int(df_.t.iloc[-1]) + step_) > 2 * step_:
+            why_ = f"بيانات BTC {tf_} قديمة (آخر شمعة مغلقة قبل {(now_ms - int(df_.t.iloc[-1]) - step_) / 60000:.0f} دقيقة)"
+        if why_:
+            print("BTC safety halt:", why_)
+            _log(data_dir, "halts.jsonl", {"kind": "btc_data_failure", "reason": why_})
+            OPS.record_cycle(data_dir, {"ts": int(now), "halt": "btc_data_failure", "mode": MODE, "data_errors": feed.failures, "reason": why_})
+            if cfg["telegram"]["risk_alert"]:
+                notifier.send(format_risk_alert("عطل مصدر البيانات", f"{why_}: أُوقفت التوصيات الجديدة في هذه الدورة (عطل في مصدر البيانات وليس شرط سوق غير متحقق؛ لا نعتمد على سياق ناقص أو قديم)."),
+                              key=f"btcdata:{hour_key}", kind="risk")
+            return {"scanned": 0, "issued": 0, "halt": "btc_data_failure", "reason": why_}
     if b1 is not None and b4 is not None:
         c = b1.close
         ch1, ch4 = float((c.iloc[-1] / c.iloc[-2] - 1) * 100), float((c.iloc[-1] / c.iloc[-5] - 1) * 100)
@@ -689,9 +830,10 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
         if level != "ok" and cfg["telegram"]["risk_alert"]:
             notifier.send(format_risk_alert("BTC", f"BTC {ch1:+.2f}% (1س) / {ch4:+.2f}% (4س) — الحالة: {level}. "
                                             + ("إيقاف كل التوصيات في هذه الدورة." if level == "crash" else "حذر في العملات البديلة.")),
-                          key=f"btc:{level}:{hour_key}")
+                          key=f"btc:{level}:{hour_key}", kind="risk")
         if level == "crash":
             print("BTC crash: no recommendations this cycle")
+            OPS.record_cycle(data_dir, {"ts": int(now), "halt": "btc_crash", "mode": MODE, "data_errors": feed.failures})
             return {"scanned": 0, "issued": 0, "halt": "btc_crash"}
     else:
         print("BTC data unavailable:", e1 or e4)
@@ -706,15 +848,23 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             ema_d = bd.close.ewm(span=int(mg.get("ema_days", 200)), adjust=False).mean()
             if float(bd.close.iloc[-1]) < float(ema_d.iloc[-1]):
                 notifier.send(format_risk_alert("السوق", f"BTC تحت المتوسط EMA{mg.get('ema_days', 200)} اليومي — وضع الانتظار: لا توصيات شراء جديدة حتى يعود فوقه."),
-                              key=f"macro:{int(now // 86400)}")
+                              key=f"macro:{int(now // 86400)}", kind="risk")
                 print("macro gate: BTC below daily EMA -> no new recommendations")
+                OPS.record_cycle(data_dir, {"ts": int(now), "halt": "macro_bear", "mode": MODE, "data_errors": feed.failures})
                 try:
                     trend_step(cfg, feed, [], bd, notifier, data_dir, now, scan_new=False)
                 except Exception as exc:
                     print("trend step error:", redact(type(exc).__name__))
                 return {"scanned": 0, "issued": 0, "halt": "macro_bear"}
         else:
-            print("macro gate: daily BTC data unavailable -> gate skipped:", ed)
+            why_ = f"بيانات BTC اليومية غير كافية/غير متاحة ({ed or 'أقل من EMA+5 شمعة'})"
+            print("macro gate halt:", why_)
+            _log(data_dir, "halts.jsonl", {"kind": "macro_data_failure", "reason": why_})
+            OPS.record_cycle(data_dir, {"ts": int(now), "halt": "macro_data_failure", "mode": MODE, "data_errors": feed.failures, "reason": why_})
+            if cfg["telegram"]["risk_alert"]:
+                notifier.send(format_risk_alert("عطل بيانات", f"{why_}: بوابة EMA اليومية مفعّلة فأُوقفت التوصيات الجديدة بدل تخطّيها."),
+                              key=f"macrodata:{int(now // 86400)}", kind="risk")
+            return {"scanned": 0, "issued": 0, "halt": "macro_data_failure"}
 
     universe = universe if universe is not None else _universe(E)
     if MODE != "off":
@@ -742,7 +892,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
         stats["feed_fault"] += 1
         if cfg["telegram"]["risk_alert"]:
             notifier.send(format_risk_alert("عطل بيانات", "فشل جلب بيانات Binance بنسبة مرتفعة: أُوقفت التوصيات في هذه الدورة (لا توصية أفضل من توصية ببيانات معطوبة)."),
-                          key=f"fault:{hour_key}")
+                          key=f"fault:{hour_key}", kind="risk")
 
     # ---- محرك القرار الموحّد: سياق الدورة (إطارات كل العملات، القوة النسبية مقابل BTC، صحة الاستراتيجيات)
     ctx = None
@@ -761,6 +911,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
         ctx = None
         print("decision ctx error:", redact(type(exc).__name__), redact(str(exc))[:100])
     _CTX["ctx"] = ctx
+    _CTX["tracker"] = tracker
 
     closed, open_recs = tracker.closed(), tracker.active_for_portfolio()
     decisions = []
@@ -800,7 +951,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             decisions.append(D)
         _log(data_dir, "decisions.jsonl", {"symbol": item["symbol"], "src": item["src"], "status": D["status"], "stage": D["stage"],
                                            "reasons": [r[0] for r in D["reasons"]], "would_reject": [c for c, _ in D["would_reject"]],
-                                           "v5_score": (D.get("v5") or {}).get("score"),
+                                           "v5_score": (D.get("__unknown__") or {}).get("score"),
                                            "v7_score": (D.get("v7") or {}).get("score", {}).get("signal_score"), "gating": D["gating"]})
 
     decisions.sort(key=lambda d: -d["signal"]["v7_score"])        # strongest first (correlation guard keeps the best)
@@ -832,7 +983,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             continue
         sg = {"entry": s.get("entry"), "stop": s.get("stop"), "tp1": s.get("tp1"), "tp2": s.get("tp2"), "tp3": s.get("tp3"), "no_book": item["src"] != "spot",
               "signal_ms": D.get("signal_close_ms"), "close_ms": D.get("signal_close_ms")}
-        okA, ntA = _analysis(cfg, data_dir, D["_h1"], sg, s.get("strategy_key") or "v5", item["symbol"], now)
+        okA, ntA = _analysis(cfg, data_dir, D["_h1"], sg, s.get("strategy_key") or "__unknown__", item["symbol"], now)
         if not okA:
             stats["analysis_rejected"] += 1
             continue
@@ -844,7 +995,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
                 np.cumprod(1 + np.nan_to_num(a)), np.cumprod(1 + np.nan_to_num(ret)))) for a in accepted):
             stats["correlated_in_scan"] += 1
             continue
-        if not _global_allow(cfg, data_dir, item["symbol"], now, s.get("strategy_key") or "v5"):
+        if not _global_allow(cfg, data_dir, item["symbol"], now, s.get("strategy_key") or "__unknown__"):
             stats["global_limit"] += 1
             continue
         sid_ms = D["signal_close_ms"]
@@ -855,6 +1006,8 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
         if dec_.get("score") is None and (D.get("v7") or {}).get("score", {}).get("signal_score") is not None:
             dec_["score"] = float(D["v7"]["score"]["signal_score"])      # عند غياب درجة المحرك (مثلاً مُعطَّل) تُعرض درجة V7 الحالية
         sg["_dec"] = dec_
+        if s.get("etype", "immediate") != "immediate" and dec_.get("support"):
+            s["cancel_below"] = float(dec_["support"])        # تُلغى التوصية المعلّقة إذا أُغلقت شمعة تحت دعم الإبطال قبل تفعيل الدخول
         sg.update(entry=s.get("entry") or sg["entry"], stop=s["stop"])
         text = _msg(cfg, item["symbol"], " + ".join(s.get("strategies", [s.get("strategy", "V5")])), sg, list(s.get("reasons", []))[:3],
                     (f"حجم تقديري: {Lv['size_usd']:,.0f}$ (مخاطرة {Lv['risk_pct']}% من {cfg['capital_usd']:,.0f}$)" if Lv.get("size_usd") else ""),
@@ -867,10 +1020,10 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             text += "\n\n" + DISCLAIMER
         sid = f"{item['src']}:{item['symbol']}:{sid_ms}"
         if cfg["telegram"]["send_new"]:
-            notifier.send(text, key=f"new:{sid}")
+            send_signal(notifier, sg, text, f"new:{sid}", item["symbol"])
             if cfg.get("channel", {}).get("on_signals", True):
                 send_chart(notifier, data_dir, item["symbol"], D["_h1"], f"chart:{sid}",
-                           levels={k: s[k] for k in ("entry", "stop", "tp1", "tp2", "tp3") if isinstance(s.get(k), (int, float))})
+                           levels={k: s[k] for k in ("entry", "stop", "tp1", "tp2", "tp3") if isinstance(s.get(k), (int, float))}, sig=sg)
         tracker.register(item, s, sid_ms, meta={"v7_score": s["v7_score"], "would_reject": [c for c, _ in D["would_reject"]]})
         try:
             E._register_outcome(item, s, now)                 # keep V5's own tracker/report working
@@ -894,13 +1047,24 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             for sk_, g_ in dfp.groupby("strategy_key"):
                 by_src[f"paper:{sk_}"] = compute_metrics(g_.reset_index(drop=True), cfg["capital_usd"])
         notifier.send(format_daily_report(by_src, u.strftime("%Y-%m-%d")),
-                      key=f"daily:{u.strftime('%Y-%m-%d')}")
+                      key=f"daily:{u.strftime('%Y-%m-%d')}", kind="report")
+        try:
+            from v7 import decision as _DEC, trade_memory as _TM, strategy_performance as _SPF
+            day_s = u.strftime("%Y-%m-%d")
+            rows_ = [r for r in _TM.joined(data_dir) if r.get("decision") in _SPF.COUNTED]
+            d0_ = dt.datetime(u.year, u.month, u.day, tzinfo=dt.timezone.utc).timestamp() * 1000
+            closed_today = sum(1 for x in tracker.closed() if (x.get("exit_ts") or 0) >= d0_)
+            last_c = (OPS.load(data_dir, now - 7200) or [{}])[-1]
+            notifier.send(OPS.daily_text(data_dir, day_s, now, by_src.get("live"), _SPF.state_report(rows_) if rows_ else None, len(tracker.active()), closed_today,
+                                         last_c.get("engines")), key=f"opsdaily:{day_s}", kind="report")
+        except Exception as exc:
+            print("ops daily report error:", redact(type(exc).__name__), redact(str(exc))[:80])
     hb = cfg["telegram"].get("heartbeat_hours", 0)
     if hb:
         top = ", ".join(f"{k}:{v}" for k, v in collections.Counter(stats).most_common(3)) or "لا شيء"
         notifier.send(f"✅ البوت يعمل (V7 / {MODE}) — {_utc_now().strftime('%Y-%m-%d %H:%M')} UTC\nفُحصت {len(ready)} من {len(universe)} عملة | توصيات هذه الدورة: {sent}"
                       f"\nأكثر أسباب الرفض: {top}\n(لا توصية = لا فرصة تجتاز الشروط الآن؛ هذه رسالة حالة وليست إشارة شراء)",
-                      key=f"hb:{int(now // (hb * 3600))}")
+                      key=f"hb:{int(now // (hb * 3600))}", kind="system")
     try:
         reporting.write_status(data_dir, cfg, MODE, dict(stats), len(universe), len(ready), sent, tracker)
     except Exception as exc:
@@ -929,7 +1093,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
 
 def _closed_df(closed):
     import pandas as pd
-    rows = [dict(x, exit_ts=x.get("exit_ts"), fees_usd=0.0) for x in closed]
+    rows = [dict(x, exit_ts=x.get("exit_ts"), fees_usd=(x.get("fees_usd") or 0.0)) for x in closed]      # الرسوم الفعلية من المتتبّع (لا صفر ثابت)
     return pd.DataFrame(rows) if rows else pd.DataFrame()
 
 
@@ -1003,10 +1167,15 @@ def main():
     telegram_selfcheck()
     if not os.getenv("TELEGRAM_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
         print("تحذير: TELEGRAM_TOKEN/TELEGRAM_CHAT_ID غير مضبوطين — تشغيل تجريبي بلا إرسال")
-    if MODE == "off":                                    # plain V5, untouched
+    from v7 import send_gate as SG
+    SG.configure(MODE)
+    if MODE == "off":                                    # plain V5: يتجاوز بوابة القرار الموحّدة -> ممنوع في الإنتاج
+        if not SG.non_production():
+            raise SystemExit("⛔ V7_MODE=off غير مسموح في الإنتاج: يتجاوز بوابة القرار الموحّدة. استخدم shadow (تحليل بلا إرسال) أو on.")
         E = load_engine(os.getenv("FILTER_MODE"), os.getenv("OPT_PRESET"))
         return E.scan_once()
     cfg, E, data_dir, cal = build()
+    SG.assert_production_ready(cfg, MODE)
     every = cfg["scan_every_min"] * 60
     while True:
         t = time.time()
