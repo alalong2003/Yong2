@@ -1,6 +1,6 @@
 name: binance-bot-v7
 on:
-  schedule: [{cron: "*/30 * * * *"}]     # كل 30 دقيقة (قد يتأخر GitHub بضع دقائق)
+     schedule: [{cron: "7,37 * * * *"}]    # كل 30 دقيقة (قد يتأخر GitHub بضع دقائق)
   workflow_dispatch:
     inputs:
       chart_symbols:
