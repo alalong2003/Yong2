@@ -138,12 +138,19 @@ def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
             continue
         if sig and sig["quote_volume_24h"] >= bc["min_quote_volume_usd"]:
             found.append((key, sig, h1))
+    if kind == "bounce" and len(found) >= int(bc.get("cluster_max", 3)):   # هبوط عام: لا نرسل ارتدادات متزامنة
+        print(f"bounce: {len(found)} إشارات في دورة واحدة = هبوط عام، تم تجاهلها")
+        found = []
     found.sort(key=lambda x: (-x[1]["votes"], -x[1]["quote_volume_24h"]))
+    rec_d, left_d = _day_budget(st, f"{kind}_day", bc.get("max_per_day", 3), now)
+    found = found[:max(0, left_d)]
     sent = 0
     px = lambda x: f"{x:.6g}"
     AR = {"oversold": "تشبع بيع (RSI/StochRSI/CCI/Williams/MFI)", "stretch": "امتداد خارج البولينجر/كلتنر", "capitulation": "حجم ذروة بيع",
           "reversal": "شمعة ارتداد مغلقة", "momentum_turn": "انعكاس الزخم (RSI+MACD أو دايفرجنس)", "money_flow": "عودة تدفق الأموال (CMF/MFI)", "structure": "دعم/اقتناص سيولة"}
     for key, sig, h1_ in found[:int(bc.get("max_per_cycle", 5))]:
+        if not _global_allow(cfg, data_dir, key, now, kind):
+            continue
         sz = BF.size_usd(sig, cfg["capital_usd"], bc)
         txt = (f"{TITLES[kind]} — {key.replace('USDT', '/USDT')} (شراء Spot فقط)\n"
                f"توافق المؤشرات: {sig['votes']}/7\n" + "\n".join(f"✅ {AR[n]}" for n in sig["agree"]) +
@@ -156,7 +163,7 @@ def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
         if cfg.get("channel", {}).get("on_signals", True):
             send_chart(notifier, data_dir, key, h1_, f"chart:{kind}:{key}:{sig['signal_ms']}",
                        levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")})
-        st[key] = now; sent += 1
+        st[key] = now; sent += 1; rec_d["n"] += 1
         _log(data_dir, f"{kind}_signals.jsonl", {"symbol": key, "signal_ms": sig["signal_ms"], **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}})
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -186,6 +193,35 @@ def _day_budget(st, key, limit, now):
     if rec["day"] != day:
         rec["day"], rec["n"] = day, 0
     return rec, max(0, int(limit) - rec["n"])
+
+
+def _global_allow(cfg, data_dir, sym, now, strategy=""):
+    """حدود عامة عبر كل الاستراتيجيات: رمز واحد لا يُرسَل أكثر من مرة كل N ساعة مهما تعددت الاستراتيجيات، وسقف لكل دورة ولكل يوم."""
+    g = {"per_symbol_h": 8, "per_cycle": 6, "per_day": 20, **cfg.get("global_limits", {})}
+    sp = os.path.join(data_dir, "global_state.json")
+    try:
+        with open(sp, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except Exception:
+        st = {}
+    syms = st.setdefault("sym", {})
+    if now - syms.get(sym, 0) < g["per_symbol_h"] * 3600:
+        return False
+    cyc = st.get("cycle") or {}
+    if cyc.get("t") != now:
+        cyc = {"t": now, "n": 0}
+    rec, left = _day_budget(st, "global", g["per_day"], now)
+    if cyc["n"] >= int(g["per_cycle"]) or left <= 0:
+        st["cycle"] = cyc
+        return False
+    cyc["n"] += 1; rec["n"] += 1; syms[sym] = now; st["cycle"] = cyc
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        with open(sp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception:
+        pass
+    return True
 
 
 def send_chart(notifier, data_dir, sym, df, key, tf="1h", levels=None, head=None, p=None):
@@ -238,7 +274,7 @@ def channel_step(cfg, fetched, fault, notifier, data_dir, now):
                 _F = _SP.features(h1.tail(420))
                 if sig["kind"] == "bounce":
                     from v7 import gates as _G
-                    okg, ro, co = _G.check("channel_bounce", _F)
+                    okg, ro, co = _G.check("channel_bounce", _F, min_confirm=3)
                     conf, why = (len(ro) + len(co), ro + co) if okg else (0, [])
                 else:
                     conf, why = _SP.confirmations(_F, len(_F["c"]) - 1, "channel")
@@ -248,29 +284,97 @@ def channel_step(cfg, fetched, fault, notifier, data_dir, now):
                 continue
             sig["confirmations"], sig["confirm_list"] = conf, why
             found.append((item["symbol"], sig, h1))
+    nb = sum(1 for f_ in found if f_[1]["kind"] == "bounce")
+    if nb >= int(cc.get("bounce_cluster_max", 3)):          # هبوط عام للسوق: ارتدادات كثيرة معاً = رهان واحد متكرر، فلا نرسلها
+        found = [f_ for f_ in found if f_[1]["kind"] != "bounce"]
+        print(f"channel: {nb} ارتدادات في دورة واحدة = هبوط عام، تم تجاهلها")
     found.sort(key=lambda x: -x[1]["quote_volume_24h"])
     sent = 0
     px = lambda x: f"{x:.6g}"
     rec_day, left = _day_budget(st, "channel", cc["max_per_day"], now)
+    rec_b, left_b = _day_budget(st, "channel_bounce", cc.get("max_bounce_per_day", 3), now)
     for key, sig, h1 in found[:int(cc["max_per_cycle"])]:
         sz = CP.size_usd(sig, cfg["capital_usd"], cc)
         txt = (f"📐 استراتيجية القناة — {key.replace('USDT', '/USDT')} (شراء Spot فقط)\nالنوع: {CHANNEL_KINDS[sig['kind']]}\n"
                f"دخول تقريبي: {px(sig['entry'])}\nوقف الخسارة: {px(sig['stop'])} ({sig['risk_pct_price']:.1f}%)\n"
                f"TP1 {px(sig['tp1'])} | TP2 {px(sig['tp2'])} | TP3 {px(sig['tp3'])}\n"
-               f"✅ تأكيد المؤشرات ({sig['confirmations']}/4): {'، '.join(sig['confirm_list'])}\n"
+               f"✅ تأكيد المؤشرات ({sig['confirmations']} شروط متحققة): {'، '.join(sig['confirm_list'])}\n"
                f"حجم تقديري: {sz:,.0f}$ (مخاطرة {cc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)\n"
                f"⚠️ {EVIDENCE['channel']} توصية وليست أمر تنفيذ؛ التزم بالوقف.")
         rec = {"symbol": key, "kind": sig["kind"], "mode": cc["mode"], "signal_ms": sig["signal_ms"],
                **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}}
         _log(data_dir, "channel_signals.jsonl", rec)
         st[key] = now
-        if cc["mode"] != "live" or left <= 0:
+        if cc["mode"] != "live" or left <= 0 or (sig["kind"] == "bounce" and left_b <= 0):
+            continue
+        if not _global_allow(cfg, data_dir, key, now, "channel"):
             continue
         left -= 1; rec_day["n"] += 1
+        if sig["kind"] == "bounce":
+            left_b -= 1; rec_b["n"] += 1
         notifier.send(txt, key=f"channel:{key}:{sig['signal_ms']}")
         if cc.get("on_signals", True):
             send_chart(notifier, data_dir, key, h1, f"channelchart:{key}:{sig['signal_ms']}",
                        levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, p=cc)
+        sent += 1
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        with open(sp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception:
+        pass
+    return sent
+
+
+EVIDENCE["gainers"] = "اختبارها على 34 عملة حقيقية لم يربح (PF 0.74–0.87 بعد التكاليف)، والصعود السريع قد ينعكس بسرعة."
+
+
+def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
+    """اصطياد الصاعدين مبكراً: اختراق 48 ساعة + حجم ≥3× + تغيّر 24س بين +5% و+30% (قبل أن تتأخر). شراء Spot فقط."""
+    from v7 import gainers as GN
+    gc = {**GN.DEFAULTS, **cfg.get("gainers", {})}
+    if gc["mode"] == "off" or fault:
+        return 0
+    sp = os.path.join(data_dir, "gainers_state.json")
+    try:
+        with open(sp, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except Exception:
+        st = {}
+    found = []
+    for item, h1, h4, h15, err in fetched:
+        if h1 is None or item["src"] != "spot" or now - st.get(item["symbol"], 0) < gc["cooldown_h"] * 3600:
+            continue
+        try:
+            sig = GN.signal(h1, gc)
+        except Exception:
+            continue
+        if sig and sig["quote_volume_24h"] >= gc["min_quote_volume_usd"]:
+            found.append((item["symbol"], sig, h1))
+    found.sort(key=lambda x: -x[1]["rvol"])
+    rec_day, left = _day_budget(st, "gainers", gc["max_per_day"], now)
+    sent = 0
+    px = lambda x: f"{x:.6g}"
+    for key, sig, h1 in found[:int(gc["max_per_cycle"])]:
+        st[key] = now
+        _log(data_dir, "gainers_signals.jsonl", {"symbol": key, "mode": gc["mode"], "signal_ms": sig["signal_ms"], "chg24": sig["chg24"],
+                                                 **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}})
+        if gc["mode"] != "live" or left <= 0:
+            continue
+        if not _global_allow(cfg, data_dir, key, now, "gainers"):
+            continue
+        left -= 1; rec_day["n"] += 1
+        sz = GN.size_usd(sig, cfg["capital_usd"], gc)
+        txt = (f"🚀 اصطياد صاعد مبكر — {key.replace('USDT', '/USDT')} (شراء Spot فقط)\n"
+               f"بداية انفجار: اختراق أعلى 48 ساعة بحجم {sig['rvol']:.1f}× المعتاد، وتغيّر 24س {sig['chg24']:+.1f}% (لم يتأخر بعد)، RSI {sig['rsi']:.0f}\n"
+               f"دخول تقريبي: {px(sig['entry'])}\nوقف الخسارة: {px(sig['stop'])} ({sig['risk_pct_price']:.1f}%)\n"
+               f"TP1 {px(sig['tp1'])} | TP2 {px(sig['tp2'])} | TP3 {px(sig['tp3'])}\n"
+               f"حجم تقديري: {sz:,.0f}$ (مخاطرة {gc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)\n"
+               f"⚠️ {EVIDENCE['gainers']} توصية وليست أمر تنفيذ؛ التزم بالوقف.")
+        notifier.send(txt, key=f"gainers:{key}:{sig['signal_ms']}")
+        if cfg.get("channel", {}).get("on_signals", True):
+            send_chart(notifier, data_dir, key, h1, f"chart:gainers:{key}:{sig['signal_ms']}",
+                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")})
         sent += 1
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -365,6 +469,8 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
             except Exception as exc:
                 print("pack paper register failed:", type(exc).__name__)
         if mode != "live" or live_n >= int(pc["max_per_cycle"]) or left <= 0:
+            continue
+        if not _global_allow(cfg, data_dir, sym, now, name):
             continue
         left -= 1; rec_day["n"] += 1
         sz = SP.size_usd(sig, cfg["capital_usd"], pc)
@@ -619,6 +725,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
         if MODE != "off":
             csent = channel_step(cfg, fetched, fault, notifier, data_dir, now)
             csent += pack_step(cfg, fetched, fault, notifier, data_dir, now, paper)
+            csent += gainers_step(cfg, fetched, fault, notifier, data_dir, now)
             chart_step(cfg, E, notifier, data_dir, now)
     except Exception as exc:
         print("channel step error:", redact(type(exc).__name__), redact(str(exc))[:120])
