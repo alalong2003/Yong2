@@ -607,7 +607,7 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
 REF_EVIDENCE = "منطق منقول من سكربت مرجعي ولم يثبت ربحه باختبار مستقل؛ درجة التوافق الفنية إرشادية وليست احتمال ربح."
 
 
-def _ref_eval(R, rc, feed, item, h1, h4, h15, btc_c, now_ms):
+def _ref_eval(R, rc, feed, item, h1, h4, h15, btc_c, now_ms, dg=None):
     """تقييم الاستراتيجيات المرجعية لعملة واحدة (شموع مغلقة فقط). -> (مرشحات، سبب_تخطي). لا يرسل شيئاً ولا يلمس الحالة."""
     sym = item["symbol"]
     c1h = R.df_to_candles(h1, "1h", now_ms)
@@ -615,11 +615,17 @@ def _ref_eval(R, rc, feed, item, h1, h4, h15, btc_c, now_ms):
     if len(c4h) < 50:
         c4h = R.resample_candles(c1h, 4)
     if len(c1h) < 100 or len(c4h) < 30:
+        if dg is not None:
+            dg["rec"] = ("ref_short_history", {"n1h": len(c1h), "n4h": len(c4h), "req1h": 100, "req4h": 30})
         return [], "ref_short_history"
     tf1h, tf4h = R.analyze_timeframe(c1h[-240:], "1h"), R.analyze_timeframe(c4h[-240:], "4h")
     lv = feed.depth_levels(item)
     depth = R.book_metrics({"bids": lv[0], "asks": lv[1]}) if lv else None
     if depth is None and item["src"] == "spot":
+        if dg is not None:
+            from v7 import diagnostics as DG
+            dg["rec"] = ("ref_no_depth", {"book": DG.book_diag(lv[0], lv[1], R.MIN_ORDERBOOK_DEPTH_USD, R.MAX_SPREAD_PCT) if lv else None,
+                                           "fetch_error": None if lv else getattr(feed, "depth_errors", {}).get(sym, "no_book")})
         return [], "ref_no_depth"                       # Spot: فشل السبريد/العمق أو غياب الدفتر = لا إشارة (لا نتجاوز الفحص)
     ask = min(a[0] for a in lv[1]) if lv else None      # Alpha بلا دفتر: لا نزعم فحصاً لم يُنجَز (البوابة الموحدة تسجّل سياسة Alpha)
     memo = {}
@@ -631,14 +637,17 @@ def _ref_eval(R, rc, feed, item, h1, h4, h15, btc_c, now_ms):
             memo["v"] = (c15, R.df_to_candles(d, "1d", now_ms))
         return memo["v"]
 
-    out, why = [], "ref_no_setup"
+    out, why = [], "ref_evaluated"
     for name in rc["strategies"]:
         if name not in R.NAMES:
             continue
         if btc_c is not None and not R.market_filter(name, btc_c, c1h):
-            why = "ref_market_filter"
+            if dg is not None:
+                dg.setdefault("strat", {})[name] = "market_filter"           # السبب لكل استراتيجية على حدة (بدل سبب واحد مضلّل)
             continue
         res = R.evaluate_strategy(name, tf4h, tf1h, depth, load_confirm)
+        if dg is not None:
+            dg.setdefault("strat", {})[name] = "signal" if res else "no_setup_or_confirm_failed"
         if res:
             info, plan = res
             out.append({"name": name, "info": info, "plan": plan, "depth": depth, "ask": ask, "tf1h": tf1h, "tf4h": tf4h, "c1h": c1h, "item": item, "h1": h1})
@@ -679,16 +688,24 @@ def ref_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
 
     def work(x):
         item, h1, h4, h15, err = x
+        dg = {}
         try:
-            return _ref_eval(R, rc, feed, item, h1, h4, h15, btc_c, now_ms)
+            out_, why_ = _ref_eval(R, rc, feed, item, h1, h4, h15, btc_c, now_ms, dg)
         except Exception as exc:
-            return [], "ref_error:" + type(exc).__name__
+            out_, why_ = [], "ref_error:" + type(exc).__name__
+        return out_, why_, dg
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         results = list(ex.map(work, items))
     cands = []
-    for out, why in results:
-        if not out:
+    from v7 import diagnostics as DG
+    for (out, why, dg), x in zip(results, items):
+        if not out and why != "ref_evaluated":
             stats[why] += 1
+            DG.primary(x[0]["symbol"], why)
+        for nm_, r_ in (dg.get("strat") or {}).items():
+            stats[f"ref_{nm_}_{r_}"] += 1                            # عدّاد لكل استراتيجية (market_filter / no_setup_or_confirm_failed / signal)
+        if dg.get("rec"):
+            DG.add(dg["rec"][0], x[0]["symbol"], x[0]["src"], **dg["rec"][1])
         cands += out
     best = {}
     for c in cands:                                                 # عملة واحدة = أعلى درجة بين الاستراتيجيات الأربع
@@ -717,6 +734,8 @@ def ref_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
         okA, ntA = _analysis(cfg, data_dir, c["h1"], sig, "ref_" + name, sym, now)
         if not okA:
             stats["ref_gate_rejected"] += 1
+            DG.primary(sym, "ref_gate_rejected")
+            DG.add("ref_gate_rejected", sym, item["src"], strategy=name, score=info["score"], reasons=list((sig.get("_dec") or {}).get("reasons") or []))
             continue
         sig["analysis_txt"] = ntA
         mode = rc["mode"]
@@ -952,10 +971,13 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
         if now - state.get(key, 0) >= prof["cooldown_h"] * 3600 and not E._has_active_signal(item["src"], item["symbol"]):
             ready.append(item)
 
+    fetch_errs = {}                                                # تشخيص فقط: نص خطأ الجلب لكل فريم
+
     def fetch(item):
         h1, e = feed.klines(item, "1h")
         h4, e2 = feed.klines(item, "4h")
-        h15, _ = feed.klines(item, "15m")
+        h15, e3 = feed.klines(item, "15m")
+        fetch_errs[item["symbol"]] = {"1h": e, "4h": e2, "15m": e3}
         return item, h1, h4, h15, (e or e2)
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         fetched = list(pool.map(fetch, ready))
@@ -987,10 +1009,14 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
     _CTX["tracker"] = tracker
 
     closed, open_recs = tracker.closed(), tracker.active_for_portfolio()
+    from v7 import diagnostics as DG
+    DG.reset()
     decisions = []
     for item, h1, h4, h15, err in fetched:
         if h1 is None or h4 is None:
             stats["no_data"] += 1
+            DG.primary(item["symbol"], "no_data")
+            DG.add("no_data", item["symbol"], item["src"], missing=[n for n, d_ in (("1h", h1), ("4h", h4)) if d_ is None], errors=fetch_errs.get(item["symbol"]))
             continue
         prof = E.PROFILES[item["src"]]
         try:
@@ -1020,6 +1046,12 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
         D["_h1"] = h1
         if D["status"] == "reject":
             stats[D["reasons"][0][0] if D["reasons"] else "reject"] += 1
+            DG.primary(item["symbol"], D["reasons"][0][0] if D["reasons"] else "reject")
+            if D["reasons"] and D["reasons"][0][0] == "data_quality":
+                try:
+                    DG.add("data_quality", item["symbol"], item["src"], text=D["reasons"][0][1], detail=DG.dq_detail(h1, h4, int(now * 1000), cfg["data_quality"]))
+                except Exception:
+                    pass
         if D["status"] == "issue":
             decisions.append(D)
         _log(data_dir, "decisions.jsonl", {"symbol": item["symbol"], "src": item["src"], "status": D["status"], "stage": D["stage"],
@@ -1160,6 +1192,10 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
     except Exception as exc:
         print("post-cycle error:", redact(type(exc).__name__), redact(str(exc))[:100])
     _CTX["ctx"] = None
+    try:
+        DG.flush(data_dir, now)                                      # تشخيص: السبب ← العملات (قراءة فقط)
+    except Exception as exc:
+        print("diagnostics error:", type(exc).__name__)
     print(f"V7[{MODE}] bottom_sent={bsent} ref+pack_sent={csent} scanned {len(ready)}/{len(universe)} | issued {sent} | {dict(stats)} | {time.time() - t0:.0f}s")
     return {"scanned": len(ready), "issued": sent, "stats": dict(stats)}
 
