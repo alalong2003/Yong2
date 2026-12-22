@@ -438,6 +438,47 @@ def send_chart(notifier, data_dir, sym, df, key, tf="1h", levels=None, head=None
         return False
 
 
+def movers_radar(fetched, now, top_n=6):
+    """رادار الصاعدين (قراءة فقط، ليس توصية): أعلى الصاعدين 24س من بيانات الدورة نفسها + السبب الرئيسي لعدم التوصية. لا يغيّر أي قرار."""
+    from v7 import diagnostics as DG
+    rows = []
+    for item, h1, h4, h15, err in fetched:
+        try:
+            if h1 is None or item["src"] != "spot" or len(h1) < 26:
+                continue
+            chg = (float(h1["close"].iloc[-1]) / float(h1["close"].iloc[-25]) - 1.0) * 100.0
+            rows.append((chg, item["symbol"]))
+        except Exception:
+            continue
+    rows.sort(reverse=True)
+    recs = {}
+    for r in DG.records():
+        recs[r["symbol"]] = r                                   # آخر سبب مسجّل للعملة
+    out = []
+    for chg, sym in rows[:top_n]:
+        if chg < 3.0:
+            break
+        r = recs.get(sym)
+        if not r:
+            why = "لا يوجد إعداد فني مكتمل (لا نمط دخول الآن)"
+        else:
+            k = r["kind"]
+            if k == "ref_no_depth":
+                why = "دفتر الأوامر ضعيف (فارق سعر/عمق أقل من الحد)"
+            elif k == "ref_gate_rejected":
+                why = "إعداد موجود لكن البوابة الأخيرة رفضته: " + "؛".join(str(x)[:50] for x in (r.get("reasons") or [])[:2])
+            elif k == "ref_short_history":
+                why = "تاريخ العملة قصير (إدراج حديث)"
+            elif k in ("data_quality", "no_data"):
+                why = "بيانات غير كافية للفحص"
+            else:
+                why = "لا يوجد إعداد فني مكتمل"
+        out.append(f"• {sym.replace('USDT', '')} {chg:+.1f}% — {why}")
+    if not out:
+        return None
+    return "📡 رادار الصاعدين (معلومة فقط، ليس توصية)\n" + "\n".join(out)
+
+
 def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
     """اصطياد الصاعدين مبكراً: اختراق 48 ساعة + حجم ≥3× + تغيّر 24س بين +5% و+30% (قبل أن تتأخر). شراء Spot فقط."""
     from v7 import gainers as GN
@@ -1184,6 +1225,14 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             csent = ref_step(cfg, fetched, fault, notifier, data_dir, now, paper)
             csent += pack_step(cfg, fetched, fault, notifier, data_dir, now, paper)
             csent += gainers_step(cfg, fetched, fault, notifier, data_dir, now)
+            _hb = cfg["telegram"].get("heartbeat_hours", 0)
+            if _hb:
+                try:
+                    _rd = movers_radar(fetched, now)
+                    if _rd:
+                        notifier.send(_rd, key=f"radar:{int(now // (_hb * 3600))}", kind="system")
+                except Exception as exc:
+                    print("radar error:", type(exc).__name__)
             chart_step(cfg, E, notifier, data_dir, now)
     except Exception as exc:
         print("extra strategies step error:", redact(type(exc).__name__), redact(str(exc))[:120])
