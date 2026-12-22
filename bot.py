@@ -1225,6 +1225,16 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
                                          last_c.get("engines")), key=f"opsdaily:{day_s}", kind="report")
         except Exception as exc:
             print("ops daily report error:", redact(type(exc).__name__), redact(str(exc))[:80])
+        try:
+            from v7 import log_export as LX
+            lp, inc_, skip_ = LX.build(data_dir, extra_dirs=(".",), secrets=(os.getenv("TELEGRAM_TOKEN", ""),),
+                                       out_path=os.path.join(data_dir, "logs_export.zip"), now_label=u.strftime("%Y-%m-%d"))
+            if lp:
+                notifier.send_document(lp, f"🗂 سجلات {u.strftime('%Y-%m-%d')} ({len(inc_)} ملف) — أرسلها لـClaude لمراجعة النتائج وتعديل البوت", key=f"logs:{u.strftime('%Y-%m-%d')}", kind="report")
+            elif skip_:
+                print("log export skipped:", skip_[:4])
+        except Exception as exc:
+            print("log export error:", redact(type(exc).__name__), redact(str(exc))[:80])
     hb = cfg["telegram"].get("heartbeat_hours", 0)
     if hb:
         top = ", ".join(f"{k}:{v}" for k, v in collections.Counter(stats).most_common(3)) or "لا شيء"
