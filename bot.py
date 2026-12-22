@@ -326,9 +326,16 @@ def _book_check(cfg, fg, sig, sym, risk_frac):
             return False, [], ["دفتر الأوامر غير متاح (مصدر الجلب غير مهيأ) — لا توصية بلا فحص السيولة والعمق"]
         return True, ["📖 دفتر الأوامر غير متاح الآن (لم يُفحص)"], []
     bp = {**SR.BOOK_DEFAULTS, **{k: fg[k] for k in SR.BOOK_DEFAULTS if k in fg}}
+    tier, size_k = sig.get("book_tier"), 1.0
+    if tier in ("deep", "weak"):                                   # استثناءات دفتر الأوامر (ref فقط): السبريد فقط يتغير؛ الانزلاق/العمق×الحجم/ميل الشراء/الجدران كما هي
+        from v7 import ref_strategies as _R
+        rcfg = {**_R.DEFAULTS, **cfg.get("ref", {})}
+        bp["max_spread_bps"] = max(bp["max_spread_bps"], float(rcfg["deep_spread_pct" if tier == "deep" else "weak_book_max_spread_pct"]) * 100.0)
+        if tier == "weak":
+            size_k = float(rcfg["weak_book_size_factor"])
     try:
         bk = fetch(sym)
-        size = min(cfg["capital_usd"] * 0.0025 / max(risk_frac, 1e-6), cfg["capital_usd"] * 0.10)
+        size = min(cfg["capital_usd"] * 0.0025 / max(risk_frac, 1e-6), cfg["capital_usd"] * 0.10) * size_k
         tp1 = float(sig.get("tp1") or sig["entry"] * (1 + risk_frac))
         ev = SR.evaluate_book(bk, float(sig["entry"]), tp1, size, bp)
         sig["_book"] = ev.get("metrics")
@@ -662,6 +669,8 @@ def _ref_eval(R, rc, feed, item, h1, h4, h15, btc_c, now_ms, dg=None):
     tf1h, tf4h = R.analyze_timeframe(c1h[-240:], "1h"), R.analyze_timeframe(c4h[-240:], "4h")
     lv = feed.depth_levels(item)
     depth = R.book_metrics({"bids": lv[0], "asks": lv[1]}) if lv else None
+    if depth is None and item["src"] == "spot" and lv:
+        depth = R.book_weak({"bids": lv[0], "asks": lv[1]})      # دفتر ضعيف: يُفحص النمط ثم توصية بحجم مخفّض وتنبيه (الحد الأدنى للعمق/السبريد ثابت)
     if depth is None and item["src"] == "spot":
         if dg is not None:
             from v7 import diagnostics as DG
@@ -755,6 +764,7 @@ def ref_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
             best[k] = c
     sent = 0
     live_n = 0
+    weak_n = 0
     rec_day, left = _day_budget(st, "ref", rc["max_per_day"], now)
     for c in sorted(best.values(), key=lambda z: -z["info"]["score"]):
         item, name, info, plan = c["item"], c["name"], c["info"], c["plan"]
@@ -772,6 +782,11 @@ def ref_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
                "risk_pct_price": plan["risk_pct"], "signal_ms": int(c1h[-1]["open_time"]), "src": item["src"],
                "quote_volume_24h": float(sum(x["quote_volume"] for x in c1h[-24:])), "ref_score": info["score"], "ref_setup": info["setup_type"],
                "rr": plan["rr_ratios"]}
+        tier = (c.get("depth") or {}).get("tier")
+        sig["book_tier"] = tier
+        if tier == "weak" and weak_n >= int(rc["weak_book_max_per_cycle"]):
+            stats["ref_weak_cap"] += 1
+            continue
         okA, ntA = _analysis(cfg, data_dir, c["h1"], sig, "ref_" + name, sym, now)
         if not okA:
             stats["ref_gate_rejected"] += 1
@@ -804,9 +819,14 @@ def ref_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
             continue
         left -= 1; rec_day["n"] += 1; live_n += 1
         sz = R.position_size(plan["risk_pct"]) * (R.BREAKOUT_SIZE_FACTOR if name in ("breakout", "retest") else 1.0)
+        weak_line = ""
+        if tier == "weak":
+            weak_n += 1
+            sz *= float(rc["weak_book_size_factor"])
+            weak_line = "\n📖 دفتر الأوامر ضعيف: الحجم مخفّض إلى %d%% — استخدم أمراً محدداً (Limit) ولا تستخدم أمر سوق" % round(float(rc["weak_book_size_factor"]) * 100)
         txt = _msg(cfg, sym, f"{R.STRATEGY_LABELS[name]} (مرجعي/{item['src']})", sig, list(info["top_factors"])[:3],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {R.RISK_PER_TRADE_PCT}% من {R.ACCOUNT_SIZE:,.0f}$)",
-                   f"🧮 توافق فني إرشادي {info['score']}/100 ({info['quality_label']}) — ليس احتمال ربح\n{REF_EVIDENCE}" + sig.get("analysis_txt", ""))
+                   f"🧮 توافق فني إرشادي {info['score']}/100 ({info['quality_label']}) — ليس احتمال ربح\n{REF_EVIDENCE}" + weak_line + sig.get("analysis_txt", ""))
         send_signal(notifier, sig, txt, f"ref:{sym}:{name}:{sig['signal_ms']}", sym)
         if cfg.get("charts", {}).get("on_signals", True):
             send_chart(notifier, data_dir, sym, c["h1"], f"chart:ref:{sym}:{name}:{sig['signal_ms']}",
