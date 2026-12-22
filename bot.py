@@ -486,6 +486,140 @@ def movers_radar(fetched, now, top_n=6):
     return "📡 رادار الصاعدين (معلومة فقط، ليس توصية)\n" + "\n".join(out)
 
 
+def kbreak_step(cfg, fetched, fault, notifier, data_dir, now):
+    """اختراق Keltner على 4h بحجم عالٍ + فلتر نظام BTC (v7/kbreak.py): القاعدة المختبرة تاريخياً ثم البوابة الموحدة كاملة. Spot فقط، توصية بلا تنفيذ."""
+    from v7 import kbreak as KB
+    kc = {**KB.DEFAULTS, **cfg.get("kbreak", {})}
+    if kc["mode"] == "off" or fault:
+        return 0
+    feed = _CTX.get("feed")
+    btc4 = None
+    try:
+        if feed is not None:
+            btc4, _ = feed.klines({"src": "spot", "symbol": "BTCUSDT"}, "4h")
+    except Exception:
+        btc4 = None
+    if kc["btc_filter"] and not KB.btc_regime_ok(btc4):
+        return 0                                                  # BTC تحت EMA200 (4h) أو غير متاح: لا توصيات من هذه الاستراتيجية
+    sp = os.path.join(data_dir, "kbreak_state.json")
+    try:
+        with open(sp, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except Exception:
+        st = {}
+    found = []
+    for item, h1, h4, h15, err in fetched:
+        if h1 is None or h4 is None or item["src"] != "spot" or now - st.get(item["symbol"], 0) < kc["cooldown_h"] * 3600:
+            continue
+        try:
+            sig = KB.signal(h4, btc4, kc)
+        except Exception:
+            continue
+        if not sig:
+            continue
+        try:
+            qv1h = float((h1["close"] * h1["volume"]).iloc[-24:].sum())
+        except Exception:
+            continue
+        if qv1h < kc["min_quote_volume_usd"]:
+            continue
+        sig["quote_volume_24h"] = qv1h
+        okA, ntA = _analysis(cfg, data_dir, h1, sig, "kbreak", item["symbol"], now)
+        if not okA:
+            continue
+        sig["analysis_txt"] = ntA
+        found.append((item["symbol"], sig, h1))
+    found.sort(key=lambda x: -x[1]["rvol"])
+    rec_day, left = _day_budget(st, "kbreak", kc["max_per_day"], now)
+    sent = 0
+    for key, sig, h1 in found[:int(kc["max_per_cycle"])]:
+        _log(data_dir, "kbreak_signals.jsonl", {"symbol": key, "mode": kc["mode"], "signal_ms": sig["signal_ms"], "rvol": sig["rvol"],
+                                                **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3", "atr")}})
+        if kc["mode"] != "live":
+            st[key] = now                                         # تجريبي: يُسجَّل مرة واحدة فقط
+            continue
+        if left <= 0 or not _global_allow(cfg, data_dir, key, now, "kbreak"):
+            continue                                              # حُجبت بسقف عام/يومي أو عملة أُرسلت لها توصية أخرى: لا تُستهلك فترة التهدئة (تُعاد المحاولة لاحقاً)
+        st[key] = now
+        left -= 1; rec_day["n"] += 1
+        sz = KB.size_usd(sig, cfg["capital_usd"], kc)
+        txt = _msg(cfg, key, "اختراق Keltner على 4h", sig,
+                   [f"إغلاق 4h فوق قناة Keltner العليا بحجم {sig['rvol']:.1f}× المعتاد", "فوق EMA200 (4h) وBTC فوق EMA200 (4h)", f"RSI {sig['rsi']:.0f}"],
+                   f"حجم تقديري: {sz:,.0f}$ (مخاطرة {kc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
+                   KB.exit_text(kc) + "\nنتيجته التاريخية ضعيفة الهامش (نسبة الربح ~40%) ولا تضمن الربح." + sig.get("analysis_txt", ""))
+        send_signal(notifier, sig, txt, f"kbreak:{key}:{sig['signal_ms']}", key)
+        if cfg.get("charts", {}).get("on_signals", True):
+            send_chart(notifier, data_dir, key, h1, f"chart:kbreak:{key}:{sig['signal_ms']}",
+                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, sig=sig)
+        sent += 1
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        with open(sp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception:
+        pass
+    return sent
+
+
+def tbreak_step(cfg, fetched, fault, notifier, data_dir, now):
+    """اختراق اتجاهي بحجم عالٍ + وقف متحرك (v7/tbreak.py): القاعدة المختبرة تاريخياً ثم البوابة الموحدة كاملة. Spot فقط، توصية بلا تنفيذ."""
+    from v7 import tbreak as TB
+    tc = {**TB.DEFAULTS, **cfg.get("tbreak", {})}
+    if tc["mode"] == "off" or fault:
+        return 0
+    sp = os.path.join(data_dir, "tbreak_state.json")
+    try:
+        with open(sp, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except Exception:
+        st = {}
+    found = []
+    for item, h1, h4, h15, err in fetched:
+        if h1 is None or item["src"] != "spot" or now - st.get(item["symbol"], 0) < tc["cooldown_h"] * 3600:
+            continue
+        try:
+            sig = TB.signal(h1, tc)
+        except Exception:
+            continue
+        if sig and sig["quote_volume_24h"] >= tc["min_quote_volume_usd"]:
+            okA, ntA = _analysis(cfg, data_dir, h1, sig, "tbreak", item["symbol"], now)
+            if not okA:
+                continue
+            sig["analysis_txt"] = ntA
+            found.append((item["symbol"], sig, h1))
+    found.sort(key=lambda x: -x[1]["rvol"])
+    rec_day, left = _day_budget(st, "tbreak", tc["max_per_day"], now)
+    sent = 0
+    for key, sig, h1 in found[:int(tc["max_per_cycle"])]:
+        _log(data_dir, "tbreak_signals.jsonl", {"symbol": key, "mode": tc["mode"], "signal_ms": sig["signal_ms"], "rvol": sig["rvol"],
+                                                **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3", "atr")}})
+        if tc["mode"] != "live":
+            st[key] = now                                         # تجريبي: يُسجَّل مرة واحدة فقط
+            continue
+        if left <= 0 or not _global_allow(cfg, data_dir, key, now, "tbreak"):
+            continue                                              # حُجبت بسقف عام/يومي أو عملة أُرسلت لها توصية أخرى: لا تُستهلك فترة التهدئة (تُعاد المحاولة لاحقاً)
+        st[key] = now
+        left -= 1; rec_day["n"] += 1
+        sz = TB.size_usd(sig, cfg["capital_usd"], tc)
+        txt = _msg(cfg, key, "اختراق اتجاهي بوقف متحرك", sig,
+                   [f"إغلاق فوق أعلى {int(tc['lookback'])} ساعة بحجم {sig['rvol']:.1f}× المعتاد", f"فوق EMA200 | RSI {sig['rsi']:.0f}", f"تغيّر 24س {sig['chg24']:+.1f}%"],
+                   f"حجم تقديري: {sz:,.0f}$ (مخاطرة {tc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
+                   TB.trail_text(sig) + "\nنمط ربحه من قلة صفقات كبيرة: نسبة الربح التاريخية ~37% وأغلب الصفقات تُغلق بخسارة صغيرة؛ نتيجته التاريخية ضعيفة الهامش ولا تضمن الربح."
+                   + sig.get("analysis_txt", ""))
+        send_signal(notifier, sig, txt, f"tbreak:{key}:{sig['signal_ms']}", key)
+        if cfg.get("charts", {}).get("on_signals", True):
+            send_chart(notifier, data_dir, key, h1, f"chart:tbreak:{key}:{sig['signal_ms']}",
+                       levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, sig=sig)
+        sent += 1
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        with open(sp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception:
+        pass
+    return sent
+
+
 def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
     """اصطياد الصاعدين مبكراً: اختراق 48 ساعة + حجم ≥3× + تغيّر 24س بين +5% و+30% (قبل أن تتأخر). شراء Spot فقط."""
     from v7 import gainers as GN
@@ -1230,7 +1364,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             lp, inc_, skip_ = LX.build(data_dir, extra_dirs=(".",), secrets=(os.getenv("TELEGRAM_TOKEN", ""),),
                                        out_path=os.path.join(data_dir, "logs_export.zip"), now_label=u.strftime("%Y-%m-%d"))
             if lp:
-                notifier.send_document(lp, f"🗂 سجلات {u.strftime('%Y-%m-%d')} ({len(inc_)} ملف) — أرسلها لـClaude لمراجعة النتائج وتعديل البوت", key=f"logs:{u.strftime('%Y-%m-%d')}", kind="report")
+                notifier.send_document(lp, f"🗂 سجلات {u.strftime('%Y-%m-%d')} ({len(inc_)} ملف) — أرسلها لـClaude لمراجعة النتائج وتعديل البوت", key=f"logs2:{u.strftime('%Y-%m-%d')}", kind="report")
             elif skip_:
                 print("log export skipped:", skip_[:4])
         except Exception as exc:
@@ -1254,6 +1388,8 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
         if MODE != "off":
             csent = ref_step(cfg, fetched, fault, notifier, data_dir, now, paper)
             csent += pack_step(cfg, fetched, fault, notifier, data_dir, now, paper)
+            csent += kbreak_step(cfg, fetched, fault, notifier, data_dir, now)
+            csent += tbreak_step(cfg, fetched, fault, notifier, data_dir, now)
             csent += gainers_step(cfg, fetched, fault, notifier, data_dir, now)
             _hb = cfg["telegram"].get("heartbeat_hours", 0)
             if _hb:
