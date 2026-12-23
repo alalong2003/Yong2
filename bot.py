@@ -230,7 +230,7 @@ def _agreement_step(kind, cfg, fetched, fault, notifier, data_dir, now):
     for key, sig, h1_ in found[:int(bc.get("max_per_cycle", 5))]:
         if not _global_allow(cfg, data_dir, key, now, kind):
             continue
-        sz = BF.size_usd(sig, cfg["capital_usd"], bc)
+        sz = BF.size_usd(sig, cfg["capital_usd"], bc) * float(sig.get("size_factor", 1.0))
         txt = _msg(cfg, key, TITLES[kind], sig, [f"{AR[n]}" for n in sig["agree"]][:3],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {bc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
                    "توافق المؤشرات: " + f"{sig['votes']}/7" + ("\n" + "\n".join(f"▫️ لم يتحقق: {AR[n]}" for n in sig["against"]) if sig["against"] else "") + sig.get("analysis_txt", ""))
@@ -534,7 +534,7 @@ def kbreak_step(cfg, fetched, fault, notifier, data_dir, now):
             continue                                              # حُجبت بسقف عام/يومي أو عملة أُرسلت لها توصية أخرى: لا تُستهلك فترة التهدئة (تُعاد المحاولة لاحقاً)
         st[key] = now
         left -= 1; rec_day["n"] += 1
-        sz = KB.size_usd(sig, cfg["capital_usd"], kc)
+        sz = KB.size_usd(sig, cfg["capital_usd"], kc) * float(sig.get("size_factor", 1.0))
         txt = _msg(cfg, key, "اختراق Keltner على 4h", sig,
                    [f"إغلاق 4h فوق قناة Keltner العليا بحجم {sig['rvol']:.1f}× المعتاد", "فوق EMA200 (4h)", f"RSI {sig['rsi']:.0f}"],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {kc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
@@ -610,7 +610,7 @@ def classic_step(cfg, fetched, fault, notifier, data_dir, now):
             continue
         st[skey] = now
         left -= 1; rec_day["n"] += 1; n_cycle += 1
-        sz = CL.size_usd(sig, cfg["capital_usd"], cc)
+        sz = CL.size_usd(sig, cfg["capital_usd"], cc) * float(sig.get("size_factor", 1.0))
         name_ar, _tf, need_btc, _h, _w, _fn, _fam, why = CL.DEFS[k]
         reasons = [why] + []
         txt = _msg(cfg, sym, name_ar + " (كلاسيكية)", sig, reasons,
@@ -669,7 +669,7 @@ def tbreak_step(cfg, fetched, fault, notifier, data_dir, now):
             continue                                              # حُجبت بسقف عام/يومي أو عملة أُرسلت لها توصية أخرى: لا تُستهلك فترة التهدئة (تُعاد المحاولة لاحقاً)
         st[key] = now
         left -= 1; rec_day["n"] += 1
-        sz = TB.size_usd(sig, cfg["capital_usd"], tc)
+        sz = TB.size_usd(sig, cfg["capital_usd"], tc) * float(sig.get("size_factor", 1.0))
         txt = _msg(cfg, key, "اختراق اتجاهي بوقف متحرك", sig,
                    [f"إغلاق فوق أعلى {int(tc['lookback'])} ساعة بحجم {sig['rvol']:.1f}× المعتاد", f"فوق EMA200 | RSI {sig['rsi']:.0f}", f"تغيّر 24س {sig['chg24']:+.1f}%"],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {tc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
@@ -728,7 +728,7 @@ def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
         if not _global_allow(cfg, data_dir, key, now, "gainers"):
             continue
         left -= 1; rec_day["n"] += 1
-        sz = GN.size_usd(sig, cfg["capital_usd"], gc)
+        sz = GN.size_usd(sig, cfg["capital_usd"], gc) * float(sig.get("size_factor", 1.0))
         txt = _msg(cfg, key, "اصطياد الصاعدين مبكراً", sig,
                    [f"اختراق أعلى 48 ساعة بحجم {sig['rvol']:.1f}× المعتاد", f"تغيّر 24س {sig['chg24']:+.1f}% (لم يتأخر بعد)", f"RSI {sig['rsi']:.0f}"],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {gc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)", sig.get("analysis_txt", ""))
@@ -837,7 +837,7 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
         if not _global_allow(cfg, data_dir, sym, now, name):
             continue
         left -= 1; rec_day["n"] += 1
-        sz = SP.size_usd(sig, cfg["capital_usd"], pc)
+        sz = SP.size_usd(sig, cfg["capital_usd"], pc) * float(sig.get("size_factor", 1.0))
         txt = _msg(cfg, sym, f"{SP.AR[name]} ({name})", sig, list(sig["reasons"])[:3],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {pc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
                    f"✅ تأكيد المؤشرات: {sig['confirmations']} مجموعات مستقلة ({'، '.join(sig['confirm_list'])})" + sig.get("analysis_txt", ""))
@@ -1021,7 +1021,7 @@ def ref_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
             stats["ref_not_sent_" + ("brake" if brake else "paper_or_limit")] += 1
             continue
         left -= 1; rec_day["n"] += 1; live_n += 1
-        sz = R.position_size(plan["risk_pct"]) * (R.BREAKOUT_SIZE_FACTOR if name in ("breakout", "retest") else 1.0)
+        sz = R.position_size(plan["risk_pct"]) * (R.BREAKOUT_SIZE_FACTOR if name in ("breakout", "retest") else 1.0) * float(sig.get("size_factor", 1.0))
         weak_line = ""
         if tier == "weak":
             weak_n += 1
