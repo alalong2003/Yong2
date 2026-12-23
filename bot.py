@@ -107,7 +107,7 @@ def trend_step(cfg, feed, universe, btc_daily, notifier, data_dir, now, scan_new
     if book.s.get("last_closed_day_done") == last_closed_ms:
         book.save()
         return {}
-    ema_days = cfg.get("macro_gate", {}).get("ema_days", 200)
+    ema_days = 200                                               # مدة بيانات BTC اليومي المطلوبة فقط (ليست بوابة)
     btc_ok = btc_daily is not None and len(btc_daily) >= ema_days + 5 and int(btc_daily.t.iloc[-1]) == last_closed_ms
     fails, total = 0, 0
     new, closed_now = [], []
@@ -122,7 +122,7 @@ def trend_step(cfg, feed, universe, btc_daily, notifier, data_dir, now, scan_new
             book.s["closed"].append(rec); del book.s["open"][sym]; closed_now.append(dict(rec, _sent=bool(pos.get("sent"))))
         else:
             book.s["open"][sym] = pos2                           # حفظ المركز المحدَّث (كان pos2 يُهمَل)
-    bull = TD.btc_bull(btc_daily, ema_days) if btc_ok else False
+    bull = True                                              # شرط «BTC اليومي فوق EMA200» محذوف نهائياً بطلب المستخدم
     gate_rejected = 0
     if scan_new and btc_ok and bull:
         items = [i for i in universe if i["src"] == "spot" and i["symbol"] not in ("BTCUSDT",) and i["symbol"] not in book.s["open"]]
@@ -171,7 +171,7 @@ def _trend_gate(cfg, data_dir, feed, it, sig, tc, now):
     okA, nt = _analysis(cfg, data_dir, h1, sg, "trend_daily", it["symbol"], now)
     if not okA:
         return False, "", sg
-    text = _msg(cfg, it["symbol"], "اتجاه يومي (Trend Daily)", sg, [f"إغلاق يومي فوق أعلى {tc['N']} يوماً وفوق EMA{tc['ema_trend']}", "BTC اليومي فوق EMA200"],
+    text = _msg(cfg, it["symbol"], "اتجاه يومي (Trend Daily)", sg, [f"إغلاق يومي فوق أعلى {tc['N']} يوماً وفوق EMA{tc['ema_trend']}", "إغلاق يومي قوي"],
                 "", f"الخروج: إغلاق يومي تحت أدنى {tc['M']} أيام أو الوقف. (الأهداف المعروضة مرجعية فقط)" + nt)
     return True, text, sg
 
@@ -492,15 +492,7 @@ def kbreak_step(cfg, fetched, fault, notifier, data_dir, now):
     kc = {**KB.DEFAULTS, **cfg.get("kbreak", {})}
     if kc["mode"] == "off" or fault:
         return 0
-    feed = _CTX.get("feed")
-    btc4 = None
-    try:
-        if feed is not None:
-            btc4, _ = feed.klines({"src": "spot", "symbol": "BTCUSDT"}, "4h")
-    except Exception:
-        btc4 = None
-    if kc["btc_filter"] and not KB.btc_regime_ok(btc4):
-        return 0                                                  # BTC تحت EMA200 (4h) أو غير متاح: لا توصيات من هذه الاستراتيجية
+    btc4 = None                                                   # فلتر BTC محذوف نهائياً
     sp = os.path.join(data_dir, "kbreak_state.json")
     try:
         with open(sp, encoding="utf-8") as fh:
@@ -544,13 +536,90 @@ def kbreak_step(cfg, fetched, fault, notifier, data_dir, now):
         left -= 1; rec_day["n"] += 1
         sz = KB.size_usd(sig, cfg["capital_usd"], kc)
         txt = _msg(cfg, key, "اختراق Keltner على 4h", sig,
-                   [f"إغلاق 4h فوق قناة Keltner العليا بحجم {sig['rvol']:.1f}× المعتاد", "فوق EMA200 (4h) وBTC فوق EMA200 (4h)", f"RSI {sig['rsi']:.0f}"],
+                   [f"إغلاق 4h فوق قناة Keltner العليا بحجم {sig['rvol']:.1f}× المعتاد", "فوق EMA200 (4h)", f"RSI {sig['rsi']:.0f}"],
                    f"حجم تقديري: {sz:,.0f}$ (مخاطرة {kc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
                    KB.exit_text(kc) + "\nنتيجته التاريخية ضعيفة الهامش (نسبة الربح ~40%) ولا تضمن الربح." + sig.get("analysis_txt", ""))
         send_signal(notifier, sig, txt, f"kbreak:{key}:{sig['signal_ms']}", key)
         if cfg.get("charts", {}).get("on_signals", True):
             send_chart(notifier, data_dir, key, h1, f"chart:kbreak:{key}:{sig['signal_ms']}",
                        levels={k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, sig=sig)
+        sent += 1
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        with open(sp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception:
+        pass
+    return sent
+
+
+def classic_step(cfg, fetched, fault, notifier, data_dir, now):
+    """12 استراتيجية كلاسيكية (v7/classics.py): كل واحدة بقاعدتها ومؤشراتها، ثم البوابة الموحدة كاملة. Spot فقط، توصية بلا تنفيذ. mode لكل استراتيجية: live|paper|off."""
+    from v7 import classics as CL
+    cc = {**CL.DEFAULTS, **cfg.get("classics", {})}
+    modes = cc.get("modes", {})
+    active = [k for k in CL.DEFS if modes.get(k, "paper") != "off"]
+    if not active or fault:
+        return 0
+    btc4 = None                                                   # فلتر BTC محذوف نهائياً
+    sp = os.path.join(data_dir, "classics_state.json")
+    try:
+        with open(sp, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except Exception:
+        st = {}
+    found = []
+    for item, h1, h4, h15, err in fetched:
+        if h1 is None or h4 is None or item["src"] != "spot":
+            continue
+        for k in active:
+            skey = f"{k}:{item['symbol']}"
+            if now - st.get(skey, 0) < cc["cooldown_h"] * 3600:
+                continue
+            try:
+                sig = CL.signal(k, h4 if CL.DEFS[k][1] == "4h" else h1, btc4, cc)
+            except Exception:
+                continue
+            if not sig:
+                continue
+            try:
+                qv1h = float((h1["close"] * h1["volume"]).iloc[-24:].sum())
+            except Exception:
+                continue
+            if qv1h < cc["min_quote_volume_usd"]:
+                continue
+            sig["quote_volume_24h"] = qv1h
+            okA, ntA = _analysis(cfg, data_dir, h1, sig, k, item["symbol"], now)
+            if not okA:
+                continue
+            sig["analysis_txt"] = ntA
+            found.append((item["symbol"], k, sig, h1))
+    found.sort(key=lambda x: -x[2]["rvol"])
+    rec_day, left = _day_budget(st, "classics", cc["max_per_day"], now)
+    sent = 0; n_cycle = 0
+    for sym, k, sig, h1 in found:
+        if n_cycle >= int(cc["max_per_cycle"]):
+            break
+        skey = f"{k}:{sym}"
+        _log(data_dir, "classic_signals.jsonl", {"symbol": sym, "strategy": k, "mode": modes.get(k, "paper"), "signal_ms": sig["signal_ms"],
+                                                 **{x: sig[x] for x in ("entry", "stop", "tp1", "tp2", "tp3", "atr")}})
+        if modes.get(k, "paper") != "live":
+            st[skey] = now                                        # تجريبي: يُسجَّل مرة واحدة فقط (وقد يُرسل عبر notify_promote إن اتفقت المؤشرات)
+            continue
+        if left <= 0 or not _global_allow(cfg, data_dir, sym, now, k):
+            continue
+        st[skey] = now
+        left -= 1; rec_day["n"] += 1; n_cycle += 1
+        sz = CL.size_usd(sig, cfg["capital_usd"], cc)
+        name_ar, _tf, need_btc, _h, _w, _fn, _fam, why = CL.DEFS[k]
+        reasons = [why] + []
+        txt = _msg(cfg, sym, name_ar + " (كلاسيكية)", sig, reasons,
+                   f"حجم تقديري: {sz:,.0f}$ (مخاطرة {cc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)",
+                   CL.exit_text(k) + "\nاجتازت اختبار الـ100 تاريخياً بهامش صغير ولا تضمن الربح." + sig.get("analysis_txt", ""))
+        send_signal(notifier, sig, txt, f"{k}:{sym}:{sig['signal_ms']}", sym)
+        if cfg.get("charts", {}).get("on_signals", True):
+            send_chart(notifier, data_dir, sym, h1, f"chart:{k}:{sym}:{sig['signal_ms']}",
+                       levels={x: sig[x] for x in ("entry", "stop", "tp1", "tp2", "tp3")}, sig=sig)
         sent += 1
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -1125,33 +1194,10 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
     else:
         print("BTC data unavailable:", e1 or e4)
 
-    # ---- macro gate (real-data finding: the long-only strategies lost in every bear phase; standing aside is the only config near break-even)
-    mg = cfg.get("macro_gate", {})
+    # بوابة BTC تحت EMA200 اليومي (macro_gate) محذوفة نهائياً بطلب المستخدم؛ نجلب اليومي فقط لوحدة الاتجاه اليومي
     bd = None
-    if MODE != "off" and (mg.get("enabled") or cfg.get("trend", {}).get("mode", "paper") != "off"):
-        bd, ed = feed.klines(btc_item, "1d", limit=int(mg.get("ema_days", 200)) + 60)
-    if MODE == "on" and mg.get("enabled"):
-        if bd is not None and len(bd) >= int(mg.get("ema_days", 200)) + 5:
-            ema_d = bd.close.ewm(span=int(mg.get("ema_days", 200)), adjust=False).mean()
-            if float(bd.close.iloc[-1]) < float(ema_d.iloc[-1]):
-                notifier.send(format_risk_alert("السوق", f"BTC تحت المتوسط EMA{mg.get('ema_days', 200)} اليومي — وضع الانتظار: لا توصيات شراء جديدة حتى يعود فوقه."),
-                              key=f"macro:{int(now // 86400)}", kind="risk")
-                print("macro gate: BTC below daily EMA -> no new recommendations")
-                OPS.record_cycle(data_dir, {"ts": int(now), "halt": "macro_bear", "mode": MODE, "data_errors": feed.failures})
-                try:
-                    trend_step(cfg, feed, [], bd, notifier, data_dir, now, scan_new=False)
-                except Exception as exc:
-                    print("trend step error:", redact(type(exc).__name__))
-                return {"scanned": 0, "issued": 0, "halt": "macro_bear"}
-        else:
-            why_ = f"بيانات BTC اليومية غير كافية/غير متاحة ({ed or 'أقل من EMA+5 شمعة'})"
-            print("macro gate halt:", why_)
-            _log(data_dir, "halts.jsonl", {"kind": "macro_data_failure", "reason": why_})
-            OPS.record_cycle(data_dir, {"ts": int(now), "halt": "macro_data_failure", "mode": MODE, "data_errors": feed.failures, "reason": why_})
-            if cfg["telegram"]["risk_alert"]:
-                notifier.send(format_risk_alert("عطل بيانات", f"{why_}: بوابة EMA اليومية مفعّلة فأُوقفت التوصيات الجديدة بدل تخطّيها."),
-                              key=f"macrodata:{int(now // 86400)}", kind="risk")
-            return {"scanned": 0, "issued": 0, "halt": "macro_data_failure"}
+    if MODE != "off" and cfg.get("trend", {}).get("mode", "paper") != "off":
+        bd, _ed = feed.klines(btc_item, "1d", limit=260)
 
     universe = universe if universe is not None else _universe(E)
     if MODE != "off":
@@ -1390,6 +1436,7 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             csent += pack_step(cfg, fetched, fault, notifier, data_dir, now, paper)
             csent += kbreak_step(cfg, fetched, fault, notifier, data_dir, now)
             csent += tbreak_step(cfg, fetched, fault, notifier, data_dir, now)
+            csent += classic_step(cfg, fetched, fault, notifier, data_dir, now)
             csent += gainers_step(cfg, fetched, fault, notifier, data_dir, now)
             _hb = cfg["telegram"].get("heartbeat_hours", 0)
             if _hb:
