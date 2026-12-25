@@ -5,6 +5,7 @@ import collections, datetime as dt, json, os, sys, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
+os.environ["MIN_VOL_SPOT"] = "300000"      # مراقبة العملات الأقل سيولة قبل انفجارها (كان 1,000,000)؛ الحد الفعلي للتوصية يبقى في البوابة
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
