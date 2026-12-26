@@ -690,6 +690,88 @@ def tbreak_step(cfg, fetched, fault, notifier, data_dir, now):
     return sent
 
 
+def mrashid_step(cfg, E, fetched, fault, notifier, data_dir, now):
+    """استراتيجية «محمد الرشيد» (v7/mrashid.py): سحب سيولة 15m ← اتجاه أكبر ← iFVG صاعد 1m ← CISD صاعد 1m ← فلاتر، ثم البوابة الموحدة كاملة.
+    Spot فقط، شراء فقط، توصية بلا تنفيذ. تجلب 1m للمرشحين فقط (حدّ أقصى max_fetch_1m). كل مرشح يُسجَّل بأسباب القبول/الرفض في التشخيص وmrashid_log.jsonl."""
+    from v7 import mrashid as MR
+    from v7 import diagnostics as DG
+    mc = {**MR.DEFAULTS, **cfg.get("mrashid", {})}
+    mode = mc.get("mode", "paper")
+    if mode == "off" or fault:
+        return 0
+    sp = os.path.join(data_dir, "mrashid_state.json")
+    try:
+        with open(sp, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except Exception:
+        st = {}
+    cands = []
+    for item, h1, h4, h15, err in fetched:
+        if h1 is None or h15 is None or item["src"] != "spot" or now - st.get(item["symbol"], 0) < mc["cooldown_h"] * 3600:
+            continue
+        try:
+            qv = float((h1["close"] * h1["volume"]).iloc[-24:].sum())
+            if qv < mc["min_quote_volume_usd"]:
+                continue
+            sw, why = MR.prefilter(h15, h1, h4, mc)
+        except Exception:
+            continue
+        if sw:
+            cands.append((qv, item, h1, h4, h15))
+    cands.sort(key=lambda x: -x[0])
+    found, n_eval = [], 0
+    for qv, item, h1, h4, h15 in cands[:int(mc["max_fetch_1m"])]:
+        sym = item["symbol"]
+        try:
+            rows = E.get(f"{E.SPOT}/api/v3/klines", {"symbol": sym, "interval": "1m", "limit": int(mc["bars_1m"]) + 1})
+            import pandas as _pd
+            d1 = _pd.DataFrame([[r[0], r[1], r[2], r[3], r[4], r[5], r[7], r[8], r[10]] for r in rows[:-1]],
+                               columns=["t", "open", "high", "low", "close", "volume", "qv", "trades", "tbq"]).astype(float)
+            d1["t"] = d1["t"].astype("int64")
+        except Exception as exc:
+            DG.add("mrashid", sym, item["src"], stage=1, text="فشل جلب 1m: " + type(exc).__name__)
+            continue
+        n_eval += 1
+        try:
+            res = MR.evaluate(sym, d1, h15, h1, h4, qv, mc)
+        except Exception as exc:
+            DG.add("mrashid", sym, item["src"], stage=1, text="خطأ تقييم: " + type(exc).__name__)
+            continue
+        txt = MR.reasons_text(res)
+        DG.add("mrashid", sym, item["src"], stage=res["stage"], text=txt)
+        _log(data_dir, "mrashid_log.jsonl", {"symbol": sym, "stage": res["stage"], "text": txt, "ok": bool(res["sig"]), "qv24": qv})
+        sig = res["sig"]
+        if not sig:
+            continue
+        okA, ntA = _analysis(cfg, data_dir, h1, sig, MR.KEY, sym, now)
+        if not okA:
+            continue
+        sig["analysis_txt"] = ntA
+        found.append((sym, sig, h1))
+    rec_day, left = _day_budget(st, "mrashid", mc["max_per_day"], now)
+    sent = 0
+    for sym, sig, h1 in found[:int(mc["max_per_cycle"])]:
+        _log(data_dir, "mrashid_signals.jsonl", {"symbol": sym, "mode": mode, "signal_ms": sig["signal_ms"], **{x: sig[x] for x in ("entry", "stop", "tp1", "tp2", "tp3", "atr")}})
+        st[sym] = now
+        if mode != "live" or left <= 0 or not _global_allow(cfg, data_dir, sym, now, MR.KEY):
+            continue
+        left -= 1; rec_day["n"] += 1
+        sz = MR.size_usd(sig, cfg["capital_usd"], mc) * float(sig.get("size_factor", 1.0))
+        txt = _msg(cfg, sym, MR.NAME_AR + " (سحب سيولة + iFVG + CISD)", sig, MR.reason_lines(sig),
+                   f"حجم تقديري: {sz:,.0f}$ (مخاطرة {mc['risk_pct']}% من {cfg['capital_usd']:,.0f}$)", MR.exit_text() + sig.get("analysis_txt", ""))
+        send_signal(notifier, sig, txt, f"{MR.KEY}:{sym}:{sig['signal_ms']}", sym)
+        if cfg.get("charts", {}).get("on_signals", True):
+            send_chart(notifier, data_dir, sym, h1, f"chart:{MR.KEY}:{sym}:{sig['signal_ms']}", levels={x: sig[x] for x in ("entry", "stop", "tp1", "tp2", "tp3")}, sig=sig)
+        sent += 1
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        with open(sp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception:
+        pass
+    return sent
+
+
 def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
     """اصطياد الصاعدين مبكراً: اختراق 48 ساعة + حجم ≥3× + تغيّر 24س بين +5% و+30% (قبل أن تتأخر). شراء Spot فقط."""
     from v7 import gainers as GN
@@ -1438,6 +1520,10 @@ def scan_v7(cfg, E, data_dir, cal, notifier=None, universe=None, feed=None, now=
             csent += kbreak_step(cfg, fetched, fault, notifier, data_dir, now)
             csent += tbreak_step(cfg, fetched, fault, notifier, data_dir, now)
             csent += classic_step(cfg, fetched, fault, notifier, data_dir, now)
+            try:
+                csent += mrashid_step(cfg, E, fetched, fault, notifier, data_dir, now)      # معزولة: خطؤها لا يوقف باقي الاستراتيجيات
+            except Exception as exc:
+                print("mrashid step error:", type(exc).__name__, redact(str(exc))[:80])
             csent += gainers_step(cfg, fetched, fault, notifier, data_dir, now)
             _hb = cfg["telegram"].get("heartbeat_hours", 0)
             if _hb:
