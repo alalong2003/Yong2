@@ -265,6 +265,8 @@ def _day_budget(st, key, limit, now):
 
 def _global_allow(cfg, data_dir, sym, now, strategy=""):
     """حدود عامة عبر كل الاستراتيجيات: رمز واحد لا يُرسَل أكثر من مرة كل N ساعة مهما تعددت الاستراتيجيات، وسقف لكل دورة ولكل يوم."""
+    if not cfg.get("spot_send", True) and not str(sym).startswith("ALPHA_"):
+        return False                      # قرار المستخدم 27/12: إرسال Alpha فقط؛ Spot تسجيل فقط (spot_send=True يعيده)
     g = {"per_symbol_h": 8, "per_cycle": 6, "per_day": 20, **cfg.get("global_limits", {})}
     sp = os.path.join(data_dir, "global_state.json")
     try:
@@ -752,9 +754,12 @@ def mrashid_step(cfg, E, fetched, fault, notifier, data_dir, now):
     sent = 0
     for sym, sig, h1 in found[:int(mc["max_per_cycle"])]:
         _log(data_dir, "mrashid_signals.jsonl", {"symbol": sym, "mode": mode, "signal_ms": sig["signal_ms"], **{x: sig[x] for x in ("entry", "stop", "tp1", "tp2", "tp3", "atr")}})
-        st[sym] = now
-        if mode != "live" or left <= 0 or not _global_allow(cfg, data_dir, sym, now, MR.KEY):
+        if mode != "live":
+            st[sym] = now                                         # تجريبي: مرة واحدة؛ الحي يبدأ التهدئة عند الإرسال الفعلي فقط
             continue
+        if left <= 0 or not _global_allow(cfg, data_dir, sym, now, MR.KEY):
+            continue
+        st[sym] = now
         left -= 1; rec_day["n"] += 1
         sz = MR.size_usd(sig, cfg["capital_usd"], mc) * float(sig.get("size_factor", 1.0))
         txt = _msg(cfg, sym, MR.NAME_AR + " (سحب سيولة + iFVG + CISD)", sig, MR.reason_lines(sig),
@@ -803,13 +808,15 @@ def gainers_step(cfg, fetched, fault, notifier, data_dir, now):
     sent = 0
     px = lambda x: f"{x:.6g}"
     for key, sig, h1 in found[:int(gc["max_per_cycle"])]:
-        st[key] = now
+        if gc["mode"] != "live":
+            st[key] = now                                         # تجريبي: مرة واحدة؛ الحي يبدأ تهدئة الـ12 ساعة عند الإرسال الفعلي فقط
         _log(data_dir, "gainers_signals.jsonl", {"symbol": key, "mode": gc["mode"], "signal_ms": sig["signal_ms"], "chg24": sig["chg24"],
                                                  **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}})
         if gc["mode"] != "live" or left <= 0:
             continue
         if not _global_allow(cfg, data_dir, key, now, "gainers"):
             continue
+        st[key] = now
         left -= 1; rec_day["n"] += 1
         sz = GN.size_usd(sig, cfg["capital_usd"], gc) * float(sig.get("size_factor", 1.0))
         txt = _msg(cfg, key, "اصطياد الصاعدين مبكراً", sig,
@@ -906,7 +913,8 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
         rec = {"symbol": sym, "strategy": name, "mode": mode, "regime": sig["regime"], "signal_ms": sig["signal_ms"],
                "clusters": sig["clusters"], "reasons": sig["reasons"], **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}}
         _log(data_dir, "pack_signals.jsonl", rec)
-        st[f"{sym}:{name}"] = now
+        if mode != "live":
+            st[f"{sym}:{name}"] = now                                   # تجريبي: مرة واحدة؛ الحي يبدأ تهدئته عند الإرسال الفعلي فقط
         if paper is not None:                                           # نتائج افتراضية تُتتبَّع تلقائياً وتظهر في التقرير اليومي
             try:
                 paper.register(item, {**{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}, "etype": "immediate", "price": sig["entry"],
@@ -919,6 +927,7 @@ def pack_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
             continue
         if not _global_allow(cfg, data_dir, sym, now, name):
             continue
+        st[f"{sym}:{name}"] = now
         left -= 1; rec_day["n"] += 1
         sz = SP.size_usd(sig, cfg["capital_usd"], pc) * float(sig.get("size_factor", 1.0))
         txt = _msg(cfg, sym, f"{SP.AR[name]} ({name})", sig, list(sig["reasons"])[:3],
@@ -1043,18 +1052,17 @@ def ref_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
         if dg.get("rec"):
             DG.add(dg["rec"][0], x[0]["symbol"], x[0]["src"], **dg["rec"][1])
         cands += out
-    best = {}
-    for c in cands:                                                 # عملة واحدة = أعلى درجة بين الاستراتيجيات الأربع
-        k = c["item"]["symbol"]
-        if k not in best or c["info"]["score"] > best[k]["info"]["score"]:
-            best[k] = c
+    handled = set()                                                 # عملة واحدة = توصية واحدة، لكن تُجرَّب كل استراتيجياتها بترتيب الدرجة حتى تمر واحدة البوابة (لا يحجب الأعلى درجةً الأقل منه إن رُفض)
+    n_syms = len({c["item"]["symbol"] for c in cands})
     sent = 0
     live_n = 0
     weak_n = 0
     rec_day, left = _day_budget(st, "ref", rc["max_per_day"], now)
-    for c in sorted(best.values(), key=lambda z: -z["info"]["score"]):
+    for c in sorted(cands, key=lambda z: -z["info"]["score"]):
         item, name, info, plan = c["item"], c["name"], c["info"], c["plan"]
         sym = item["symbol"]
+        if sym in handled:
+            continue
         skey = f"{item['src']}:{sym}"
         if R.should_suppress_alert(st, skey, info["setup_type"], plan["reference_entry"]):
             stats["ref_cooldown"] += 1
@@ -1079,14 +1087,16 @@ def ref_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
             DG.primary(sym, "ref_gate_rejected")
             DG.add("ref_gate_rejected", sym, item["src"], strategy=name, score=info["score"], reasons=list((sig.get("_dec") or {}).get("reasons") or []))
             continue
+        handled.add(sym)                                            # مرّت البوابة: لا تُجرَّب استراتيجية أخرى لنفس العملة
         sig["analysis_txt"] = ntA
         mode = rc["mode"]
         _log(data_dir, "ref_signals.jsonl", {"symbol": sym, "market": item["src"], "strategy": name, "mode": mode, "score": info["score"], "signal_ms": sig["signal_ms"],
                                            **{k: sig[k] for k in ("entry", "stop", "tp1", "tp2", "tp3")}})
-        st[skey] = {"timestamp": now, "price": plan["reference_entry"], "setup_type": info["setup_type"]}
         will_send = mode == "live" and live_n < int(rc["max_per_cycle"]) and left > 0 and brake is None
         if will_send and not _global_allow(cfg, data_dir, sym, now, "ref_" + name):
             will_send = False
+        if will_send:                                               # تهدئة الـ180 دقيقة تبدأ عند الإرسال الفعلي فقط؛ توصية مكتومة/محجوبة بسقف لا تحجب إعادة المحاولة في الدورة التالية
+            st[skey] = {"timestamp": now, "price": plan["reference_entry"], "setup_type": info["setup_type"]}
         cand = {"state_key": f"{skey}:{name}:{sig['signal_ms']}", "market": item["src"].capitalize(), "symbol": sym, "price": plan["reference_entry"],
                 "score_info": {**info, "strategy": name}, "risk_plan": plan}
         try:
@@ -1125,7 +1135,7 @@ def ref_step(cfg, fetched, fault, notifier, data_dir, now, paper=None):
             json.dump(st, fh)
     except Exception as exc:
         print("ref state save failed:", type(exc).__name__)
-    print(f"V7 ref[{rc['mode']}] candidates={len(best)} sent={sent} brake={brake} | {dict(stats)}")
+    print(f"V7 ref[{rc['mode']}] candidates={n_syms} sent={sent} brake={brake} | {dict(stats)}")
     return sent
 
 
